@@ -1384,6 +1384,7 @@ mod tests {
             versioning: None,
             mcp: None,
             extensible_columns,
+            is_view: false,
         }
     }
 

@@ -93,6 +93,10 @@ pub struct ResolvedEntity {
     /// whose per-tenant field definitions live in the KV registry and whose keys are
     /// RSQL-filterable/sortable via the `<column>.<key>` syntax. Empty when none configured.
     pub extensible_columns: Vec<String>,
+    /// When true, this entity reads a package view (`api_entities.entity_id` names a view):
+    /// `table_id` is the view id and `table_name` the view name. Authrs checks it as
+    /// `view:{view_id}` with action `get`, the same resource the refresh/status checks use.
+    pub is_view: bool,
 }
 
 /// A query whose named params have been translated to positional placeholders and whose

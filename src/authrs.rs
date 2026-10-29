@@ -5,6 +5,9 @@
 //!
 //! Resource format: `service:{SERVICE_NAME}/package:{package_id}/table:{table_name}`
 //! Action format:   `{httpVerb}{PascalCaseTableName}` e.g. `getMaterials`, `postMaterials`
+//!
+//! Entities over a package view are checked as `service:{SERVICE_NAME}/package:{package_id}/view:{view_id}`
+//! with the plain verb (`get`) — the same resource the view refresh/status checks use.
 
 use crate::case::to_camel_case;
 use crate::config::{ResolvedEntity, ResolvedQuery};
@@ -93,6 +96,32 @@ fn pascal_case(s: &str) -> String {
     }
 }
 
+/// Resource path and action name authrs checks for an entity operation.
+fn entity_permission_target(
+    service_name: &str,
+    entity: &ResolvedEntity,
+    http_verb: &str,
+) -> (String, String) {
+    if entity.is_view {
+        // View entities share the `view:{view_id}` resource with refresh/status; the resource
+        // type already names the view, so the action is the bare verb.
+        return (
+            format!(
+                "service:{}/package:{}/view:{}",
+                service_name, entity.package_id, entity.table_id
+            ),
+            http_verb.to_string(),
+        );
+    }
+    (
+        format!(
+            "service:{}/package:{}/table:{}",
+            service_name, entity.package_id, entity.table_name
+        ),
+        format!("{}{}", http_verb, pascal_case(&entity.table_name)),
+    )
+}
+
 /// Check entity permission against authrs. No-op when authrs is not configured (client_opt is None).
 ///
 /// Requires `X-User-ID` header when authrs is configured; returns Unauthorized if missing.
@@ -113,11 +142,7 @@ pub async fn check_entity_permission_opt(
         user_id.ok_or_else(|| AppError::Unauthorized("X-User-ID header is required".into()))?;
     let tenant_id = tenant_id.unwrap_or("");
 
-    let action = format!("{}{}", http_verb, pascal_case(&entity.table_name));
-    let resource = format!(
-        "service:{}/package:{}/table:{}",
-        client.service_name, entity.package_id, entity.table_name
-    );
+    let (resource, action) = entity_permission_target(&client.service_name, entity, http_verb);
 
     tracing::debug!(
         user_id = %user_id,
@@ -182,7 +207,8 @@ pub async fn check_query_permission_opt(
 /// Check view permission against authrs. No-op when authrs is not configured.
 ///
 /// Resource format: `service:{SERVICE_NAME}/package:{package_id}/view:{view_id}`
-/// Action format:   `{action}` (`get` for status, `refresh`).
+/// Action format:   `{action}` (`get` for status, `refresh`). Reading a view entity also checks
+/// `get` on this resource (see [`check_entity_permission_opt`]).
 pub async fn check_view_permission_opt(
     client_opt: &Option<Arc<AuthrsClient>>,
     tenant_id: Option<&str>,
@@ -258,4 +284,61 @@ async fn check_package_resource_permission_opt(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PkType;
+    use std::collections::{HashMap, HashSet};
+
+    fn entity(table_id: &str, table_name: &str, is_view: bool) -> ResolvedEntity {
+        ResolvedEntity {
+            table_id: table_id.into(),
+            schema_name: "analytics".into(),
+            table_name: table_name.into(),
+            path_segment: table_name.into(),
+            pk_columns: vec!["id".into()],
+            pk_type: PkType::Uuid,
+            columns: vec![],
+            operations: vec!["list".into(), "read".into()],
+            sensitive_columns: HashSet::new(),
+            includes: vec![],
+            validation: HashMap::new(),
+            events: vec![],
+            archive_field: None,
+            package_id: "siemens_analytics".into(),
+            audit_log: false,
+            global: false,
+            parent_ref_column: None,
+            versioning: None,
+            mcp: None,
+            extensible_columns: vec![],
+            is_view,
+        }
+    }
+
+    #[test]
+    fn table_entity_checks_table_resource_with_pascal_action() {
+        let e = entity("t_orders", "bom_items", false);
+        assert_eq!(
+            entity_permission_target("core", &e, "get"),
+            (
+                "service:core/package:siemens_analytics/table:bom_items".to_string(),
+                "getBomItems".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn view_entity_checks_view_resource_by_id_with_plain_verb() {
+        let e = entity("project_journey", "v_project_journey_dashboard", true);
+        assert_eq!(
+            entity_permission_target("core", &e, "get"),
+            (
+                "service:core/package:siemens_analytics/view:project_journey".to_string(),
+                "get".to_string()
+            )
+        );
+    }
 }

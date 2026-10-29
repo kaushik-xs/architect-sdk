@@ -4913,6 +4913,7 @@ mod global_write_tests {
             versioning: None,
             mcp: None,
             extensible_columns: vec![],
+            is_view: false,
         }
     }
 
@@ -4974,6 +4975,7 @@ mod event_include_tests {
             versioning: None,
             mcp: None,
             extensible_columns: vec![],
+            is_view: false,
         }
     }
 

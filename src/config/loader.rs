@@ -200,6 +200,7 @@ pub fn resolve(config: &FullConfig) -> Result<ResolvedModel, ConfigError> {
             versioning: table.versioning.clone(),
             mcp: api.mcp.clone(),
             extensible_columns,
+            is_view: false,
         };
         entity_by_path.insert(api.path_segment.clone(), entity.clone());
         entities.push(entity);
@@ -233,6 +234,7 @@ pub fn resolve(config: &FullConfig) -> Result<ResolvedModel, ConfigError> {
                 versioning: None,
                 mcp: None,
                 extensible_columns: Vec::new(),
+                is_view: false,
             };
             audit_entity
         })
@@ -336,6 +338,7 @@ fn resolve_view_entity(
         versioning: None,
         mcp: api.mcp.clone(),
         extensible_columns: Vec::new(),
+        is_view: true,
     }
 }
 
@@ -1012,6 +1015,7 @@ mod tests {
             versioning: None,
             mcp: None,
             extensible_columns: vec![],
+            is_view: false,
         }
     }
 

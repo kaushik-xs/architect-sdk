@@ -1351,6 +1351,7 @@ mod versioning_tests {
             versioning: None,
             mcp: None,
             extensible_columns: vec![],
+            is_view: false,
         }
     }
 

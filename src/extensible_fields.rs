@@ -628,6 +628,7 @@ mod tests {
             versioning: None,
             mcp: None,
             extensible_columns: vec![column.into()],
+            is_view: false,
         }
     }
 
