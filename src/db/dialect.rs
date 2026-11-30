@@ -324,6 +324,26 @@ pub trait Dialect: Send + Sync + 'static {
     fn null_text_expr(&self) -> &'static str {
         "CAST(NULL AS TEXT)"
     }
+
+    /// Statements that bump a formatted-ID counter in `qualified` (a `{table}_id_counters`
+    /// table) and read its new value. Every statement binds the same three parameters —
+    /// tenant id, column name, counter key — and the last one returns the new `last_value`.
+    fn id_counter_next_sql(&self, qualified: &str) -> Vec<String> {
+        let (p1, p2, p3) = (
+            self.placeholder(1),
+            self.placeholder(2),
+            self.placeholder(3),
+        );
+        // In SQLite's DO UPDATE SET an unqualified column means the existing row.
+        vec![format!(
+            "INSERT INTO {} (\"tenant_id\", \"column_name\", \"counter_key\", \"last_value\") \
+             VALUES ({}, {}, {}, 1) \
+             ON CONFLICT (\"tenant_id\", \"column_name\", \"counter_key\") \
+             DO UPDATE SET \"last_value\" = \"last_value\" + 1 \
+             RETURNING \"last_value\"",
+            qualified, p1, p2, p3
+        )]
+    }
 }
 
 /// `('s1', 't1'), ('s2', 't2')` — a row-value list for `(schema, table) IN (…)` filters.

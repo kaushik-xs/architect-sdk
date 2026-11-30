@@ -914,7 +914,9 @@ pub struct UninstallPath {
     pub package_id: String,
 }
 
-/// DELETE /api/v1/config/package/:package_id — uninstall package: revert migrations in tenant DB, delete all _sys_* config and KV data, remove package record. X-Tenant-ID required.
+/// DELETE /api/v1/config/package/:package_id — uninstall package: revert migrations on every tenant
+/// database (the same targets install applies DDL to), then delete all _sys_* config and KV data and
+/// the package record. X-Tenant-ID required (any registered tenant).
 pub async fn uninstall_package(
     TenantId(tenant_id_opt): TenantId,
     State(state): State<AppState>,
@@ -924,13 +926,14 @@ pub async fn uninstall_package(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::BadRequest("X-Tenant-ID header is required".into()))?;
+    state
+        .tenant_registry
+        .get(tenant_id)
+        .ok_or_else(|| AppError::NotFound(format!("tenant not found: {}", tenant_id)))?;
 
-    let ctx = resolve_tenant_context(&state, Some(tenant_id), None, Some(&package_id)).await?;
-    let config_pool = ctx.config_pool();
-    let migration_pool = ctx.migration_pool();
-    let schema_override = ctx.schema_override();
-    let package_cache_key = ctx.package_cache_key().to_string();
-
+    // Like install: the package record lives in the architect DB, and its DDL was applied to
+    // every tenant database, so every one of them is reverted.
+    let config_pool = &state.pool;
     let installed = list_package_ids(config_pool).await?;
     if !installed.contains(&package_id) {
         return Err(AppError::NotFound(format!(
@@ -964,53 +967,80 @@ pub async fn uninstall_package(
         .await
         .map_err(AppError::Config)?;
 
-    // Block uninstall if views outside this package read its tables: the revert drops tables
-    // with CASCADE, which on Postgres would drop those views silently.
-    let dependent_views = find_external_dependent_views(
-        migration_pool,
-        state.dialect.as_ref(),
-        &config,
-        schema_override,
-    )
-    .await?;
+    // Check every target before any of them changes: an unreachable database would keep the
+    // package's tables after the record is gone, and the revert drops tables with CASCADE, which
+    // on Postgres would silently drop views outside the package that read them.
+    let targets = ddl_targets(&state).await;
+    let mut pools: Vec<(DdlTarget, Pool)> = Vec::with_capacity(targets.len());
+    for t in targets {
+        match t.pool.clone() {
+            Ok(pool) => pools.push((t, pool)),
+            Err(e) => {
+                return Err(AppError::BadRequest(format!(
+                    "cannot uninstall '{}': tenant database '{}' is unreachable ({}); nothing \
+                     was dropped",
+                    package_id, t.name, e
+                )))
+            }
+        }
+    }
+    let mut dependent_views: Vec<String> = Vec::new();
+    for (t, pool) in &pools {
+        for v in find_external_dependent_views(pool, state.dialect.as_ref(), &config, None).await? {
+            dependent_views.push(format!("{} ({})", v, t.name));
+        }
+    }
     if !dependent_views.is_empty() {
         return Err(AppError::Conflict(format!(
             "cannot uninstall '{}': views outside the package read its tables: [{}]; drop them or uninstall the packages that own them first",
             package_id,
-            dependent_views
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            dependent_views.join(", ")
         )));
     }
 
-    revert_migrations(migration_pool, &config, schema_override).await?;
+    // Drops are IF EXISTS, so after a failure part-way the uninstall can simply be retried: the
+    // package record is only deleted once every target is reverted.
+    let mut reverted: Vec<TenantMigrationOutcome> = Vec::with_capacity(pools.len());
+    for (t, pool) in &pools {
+        revert_migrations(pool, &config, None).await?;
+        reverted.push(TenantMigrationOutcome {
+            target: t.name.clone(),
+            strategy: t.strategy.to_string(),
+            status: "reverted".to_string(),
+            warnings: vec![],
+            skipped: vec![],
+            error: None,
+        });
+    }
     delete_package_and_config(config_pool, &package_id).await?;
 
     {
+        // Install fills the shared slot and one `package_id:tenant` slot per Database tenant.
+        let tenant_prefix = format!("{}:", package_id);
         state
             .package_models
             .write()
             .map_err(|_| AppError::BadRequest("state lock".into()))?
-            .remove(&package_cache_key);
+            .retain(|key, _| key != &package_id && !key.starts_with(&tenant_prefix));
     }
-    // A package was removed: drop the cached cross-package index so it rebuilds on the next include.
+    // Install also made this package the default model; reload it from the architect DB (this
+    // also drops the cached cross-package index).
+    let _ = reload_model(&state).await;
     crate::handlers::entity::invalidate_cross_package_index(&state);
-
-    // Reload default model when uninstall was on the central DB so in-memory state stays in sync (no process restart needed).
-    if std::ptr::eq(&state.pool as *const _, config_pool as *const _) {
-        let _ = reload_model(&state).await;
-    }
 
     #[derive(serde::Serialize)]
     struct UninstallResponse {
         package_id: String,
+        /// Every tenant database the package's tables were dropped from.
+        tenant_migrations: Vec<TenantMigrationOutcome>,
     }
     Ok((
         axum::http::StatusCode::OK,
         Json(crate::response::SuccessOne {
-            data: UninstallResponse { package_id },
+            data: UninstallResponse {
+                package_id,
+                tenant_migrations: reverted,
+            },
             meta: None,
         }),
     ))

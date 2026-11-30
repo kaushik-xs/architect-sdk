@@ -935,7 +935,8 @@ pub fn update(
         let Some(c) = col_by_name.get(k.as_str()) else {
             continue;
         };
-        if c.generated {
+        // Generated and formatted-ID columns are server-assigned; a client value is ignored.
+        if c.generated || c.id_format.is_some() {
             continue;
         }
         let v = coerce_json_value_for_column(v.clone(), c.pg_type.as_deref());
@@ -1314,6 +1315,7 @@ mod versioning_tests {
                     asset_is_array: false,
                     asset_config: None,
                     generated: false,
+                    id_format: None,
                 },
                 ColumnInfo {
                     name: "name".into(),
@@ -1325,6 +1327,7 @@ mod versioning_tests {
                     asset_is_array: false,
                     asset_config: None,
                     generated: false,
+                    id_format: None,
                 },
                 ColumnInfo {
                     name: "updated_at".into(),
@@ -1336,6 +1339,7 @@ mod versioning_tests {
                     asset_is_array: false,
                     asset_config: None,
                     generated: false,
+                    id_format: None,
                 },
             ],
             operations: vec![],
@@ -1367,6 +1371,7 @@ mod versioning_tests {
             asset_is_array: false,
             asset_config: None,
             generated: true,
+            id_format: None,
         });
         entity
     }

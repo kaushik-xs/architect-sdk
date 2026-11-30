@@ -158,6 +158,23 @@ pub struct ColumnConfig {
     /// create/update are ignored. Cannot be combined with `default`.
     #[serde(default)]
     pub generated: Option<GeneratedColumnConfig>,
+    /// When set, the server assigns the column on insert from a pattern with an auto-incrementing
+    /// counter (e.g. `INV-{YYYY}-{seq:5}`; see [`crate::id_format`]). Read-only over the API:
+    /// values supplied on create/update are ignored. Text columns only.
+    #[serde(default)]
+    pub id_format: Option<IdFormatConfig>,
+}
+
+/// Server-assigned formatted ID for a text column.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IdFormatConfig {
+    /// Pattern with exactly one `{seq}` / `{seq:N}` token, plus optional `{YYYY}` `{YY}` `{MM}`
+    /// `{DD}` and `{col:name}` tokens. The counter restarts whenever the rest of the rendered
+    /// pattern changes (e.g. each year for `INV-{YYYY}-{seq:5}`).
+    pub pattern: String,
+    /// Fixed UTC offset for date tokens (`+05:30`, `-08:00`); UTC when omitted.
+    #[serde(default)]
+    pub utc_offset: Option<String>,
 }
 
 /// Database-computed column definition. The expression is trusted SQL authored in the package

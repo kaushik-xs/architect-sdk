@@ -224,7 +224,8 @@ fn column_properties(
         if pk_set.contains(&col.name) {
             continue;
         }
-        if entity.sensitive_columns.contains(&col.name) || col.generated {
+        if entity.sensitive_columns.contains(&col.name) || col.generated || col.id_format.is_some()
+        {
             continue;
         }
         if col.has_default && !col.nullable {

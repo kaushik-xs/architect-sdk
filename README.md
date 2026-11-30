@@ -137,6 +137,15 @@ These tests run the full CRUD stack — migrations, SQL builder, `CrudService`, 
 | `src/config/loader.rs` | **64.29%** | **64.06%** | **68.28%** |
 | `src/db/sqlite.rs` | **50.00%** | **61.54%** | **48.98%** |
 
+### Postgres end-to-end tests (opt-in)
+
+`tests/postgres_integration.rs` drives the real axum router (package install/upgrade/uninstall, entity CRUD over HTTP) against throwaway databases, with a Database-strategy tenant and two RLS tenants. It needs a Postgres server where the user may `CREATE DATABASE`; databases are named `architect_e2e_*` and dropped afterwards. Without `ARCHITECT_PG_TEST_URL` the test is a no-op.
+
+```bash
+ARCHITECT_PG_TEST_URL=postgres://postgres:postgres@localhost:5432/postgres \
+  cargo test --no-default-features --features postgres --test postgres_integration
+```
+
 To regenerate coverage numbers and update this file automatically (requires `llvm` via Homebrew):
 
 ```bash
@@ -379,6 +388,8 @@ DELETE /api/v1/config/package/my-package
 X-Tenant-ID: acme
 ```
 
+Like install, uninstall acts on every tenant database (the shared RLS database and each Database-strategy tenant's own), whichever registered tenant sends it; the response lists them under `tenant_migrations`. It is refused with nothing dropped if any tenant database is unreachable, and the package record is deleted only after every database has been reverted, so a failed uninstall can simply be retried.
+
 Programmatic usage:
 
 ```rust
@@ -588,6 +599,30 @@ The column is emitted as `GENERATED ALWAYS AS (…) STORED`, so it is always con
 - **Upgrades**: adding one is an `ADD COLUMN`. SQLite cannot add a STORED generated column, so on SQLite an *added* column is `VIRTUAL`. Changing the expression is done in place (`set_generated_expression`: Postgres 17+ `SET EXPRESSION`, MySQL `MODIFY COLUMN`). Making one regular keeps its values (`drop_generated_expression`: Postgres 13+ `DROP EXPRESSION`, MySQL `MODIFY COLUMN`). Turning a regular column into a generated one, and any expression change on SQLite, is reported for manual action.
 - Audit and history tables store the computed value as a plain column.
 
+### 13. Formatted IDs (Auto-Increment Patterns)
+
+A text column can be assigned by the server on insert from a pattern containing an auto-incrementing counter:
+
+```json
+{ "id": "col_inv_no", "table_id": "tbl_invoices",
+  "name": "invoice_no", "type": "text", "nullable": false,
+  "id_format": { "pattern": "INV-{YYYY}-{seq:5}", "utc_offset": "+05:30" } }
+```
+
+| Token | Renders |
+|---|---|
+| `{seq}` / `{seq:N}` | The counter, zero-padded to N digits (1–20); never truncated. Exactly one per pattern. |
+| `{YYYY}` `{YY}` `{MM}` `{DD}` | Insert date in `utc_offset` (fixed offset such as `+05:30`; UTC when omitted). |
+| `{col:name}` | Value of another column of the same row, taken from the create request (422 when missing). |
+| `{{` `}}` | Literal braces. |
+
+- **Counter resets come from the pattern.** A counter is keyed by tenant + column + the pattern rendered without `{seq}`. `ORD-{seq:6}` never resets, `INV-{YYYY}-{seq:5}` restarts at 1 each year, and `{col:branch}/{YY}{MM}/{seq:4}` counts per branch per month.
+- **Gapless and per tenant.** Counters live in the companion table `{table}_id_counters`, created by install/upgrade and dropped on uninstall. The bump runs in the insert's transaction, so a failed insert (or a failed row in a bulk request) gives its number back. RLS tenants get their own counters; Database-strategy tenants have their own database anyway.
+- **Read-only over the API**: client values are ignored on create and update, and the column is left out of OpenAPI/MCP request schemas.
+- **Rules**: text columns only; not with `default`/`generated`, not in the primary key, not asset/extensible, no `required` validation rule. `{col:…}` must name a client-supplied column of the same table and must be separated from `{seq}` by literal text (`{col:a}{seq}` is ambiguous).
+- **Concurrency**: inserts sharing a counter key wait for each other's transactions (row lock on the counter), so this suits business numbers (orders, invoices), not very high-volume tables.
+- No unique index is added automatically. On a non-RLS table add one in `indexes`; on RLS tables the same value can legitimately exist in two tenants.
+
 ---
 
 ## Environment Variables
@@ -740,7 +775,7 @@ Use these names in `"type"` fields. The SDK maps them to the correct DDL type fo
 | `text` | `TEXT` | Unbounded unicode text |
 | `varchar` | `VARCHAR(n)`, `character varying` | Variable-length text with optional cap |
 | `char` | `CHAR(n)`, `character` | Fixed-length text |
-| `int` | `INTEGER`, `INT`, `serial` | 32-bit integer (serial = auto-increment) |
+| `int` | `INTEGER`, `INT`, `serial` | 32-bit integer (serial = auto-increment; omitted from inserts so the sequence fills it) |
 | `bigint` | `BIGINT`, `bigserial` | 64-bit integer |
 | `smallint` | `SMALLINT` | 16-bit integer |
 | `float` | `DOUBLE PRECISION`, `float8` | 64-bit float |
@@ -805,6 +840,8 @@ Every table automatically gets: `created_at`, `updated_at`, `archived_at`, `crea
 ```
 
 **Validation rules:** `required`, `min_length`, `max_length`, `pattern` (regex), `allowed` (enum list), `minimum`, `maximum`, `format` (`email` | `uuid`).
+
+**`id_format`** *(object, text columns only)*: server-assigned formatted ID with an auto-incrementing counter, e.g. `{ "pattern": "INV-{YYYY}-{seq:5}" }`. See [Formatted IDs](#13-formatted-ids-auto-increment-patterns).
 
 **`extensible`** *(boolean, JSON/JSONB columns only)*: marks the column as a per-tenant custom-fields bag. Its keys are defined per tenant via the registry admin API and become RSQL filterable/sortable. Ignored (with a warning) on non-JSON columns. See [Extensible Fields](#11-extensible-fields-per-tenant-custom-fields).
 

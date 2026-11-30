@@ -271,6 +271,24 @@ impl Dialect for MySqlDialect {
         "CAST(NULL AS CHAR)"
     }
 
+    fn id_counter_next_sql(&self, qualified: &str) -> Vec<String> {
+        // No RETURNING: bump, then read back. The upsert holds the row lock until the
+        // surrounding transaction ends, so the read sees this bump only.
+        vec![
+            format!(
+                "INSERT INTO {} (\"tenant_id\", \"column_name\", \"counter_key\", \"last_value\") \
+                 VALUES (?, ?, ?, 1) \
+                 ON DUPLICATE KEY UPDATE \"last_value\" = \"last_value\" + 1",
+                qualified
+            ),
+            format!(
+                "SELECT \"last_value\" FROM {} \
+                 WHERE \"tenant_id\" = ? AND \"column_name\" = ? AND \"counter_key\" = ?",
+                qualified
+            ),
+        ]
+    }
+
     fn dependent_views_sql(&self, tables: &[(String, String)]) -> Option<String> {
         // VIEW_TABLE_USAGE / VIEW_COLUMN_USAGE exist from MySQL 8.0.13. MySQL does not cascade
         // the drop; the views would be left invalid instead. Table-level rows (column '') catch

@@ -132,8 +132,9 @@ fn entity_body_schema(entity: &ResolvedEntity, for_create: bool) -> Schema {
         )));
     let mut required = Vec::new();
     for col in &entity.columns {
-        // Generated columns are database-computed and read-only.
-        if entity.sensitive_columns.contains(&col.name) || col.generated {
+        // Generated and formatted-ID columns are server-assigned and read-only.
+        if entity.sensitive_columns.contains(&col.name) || col.generated || col.id_format.is_some()
+        {
             continue;
         }
         let camel = to_camel_case(&col.name);
@@ -570,7 +571,11 @@ fn graph_child_body_schema(child: &ResolvedEntity, fk_column: &str) -> Schema {
         )));
     let mut required = Vec::new();
     for col in &child.columns {
-        if child.sensitive_columns.contains(&col.name) || col.name == *fk_column || col.generated {
+        if child.sensitive_columns.contains(&col.name)
+            || col.name == *fk_column
+            || col.generated
+            || col.id_format.is_some()
+        {
             continue;
         }
         let camel = to_camel_case(&col.name);

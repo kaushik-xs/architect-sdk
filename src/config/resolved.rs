@@ -54,6 +54,9 @@ pub struct ColumnInfo {
     /// True when the column is computed by the database (`generated` in config). Generated
     /// columns are returned on reads but never written by INSERT/UPDATE.
     pub generated: bool,
+    /// Parsed `id_format` pattern: the server assigns the column on insert and never lets the
+    /// client write it.
+    pub id_format: Option<crate::id_format::IdPattern>,
 }
 
 #[derive(Clone, Debug)]

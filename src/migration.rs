@@ -403,6 +403,12 @@ pub async fn apply_migrations(
             .await;
         }
 
+        if cols.iter().any(|c| c.id_format.is_some()) {
+            sqlx::query(&id_counter_table_ddl(schema_raw, &t.name))
+                .execute(pool)
+                .await?;
+        }
+
         if t.audit_log {
             let audit_sql = audit_table_ddl(schema_raw, &t.name, cols, dialect);
             sqlx::query(&audit_sql).execute(pool).await?;
@@ -1132,7 +1138,8 @@ fn view_plan_steps(
 }
 
 /// Physical tables `revert_migrations` drops for a package, as `(schema, table)` pairs: each
-/// table's `_audit` / `_history` companions (when enabled) followed by the table itself.
+/// table's `_audit` / `_id_counters` / `_history` companions (when enabled) followed by the
+/// table itself.
 fn package_physical_tables(
     config: &FullConfig,
     schema_override: Option<&str>,
@@ -1161,6 +1168,12 @@ fn package_physical_tables(
         let schema_raw = schema_override.unwrap_or(&schema.name).to_string();
         if t.audit_log {
             out.push((schema_raw.clone(), format!("{}_audit", t.name)));
+        }
+        if table_has_id_format(config, &t.id) {
+            out.push((
+                schema_raw.clone(),
+                crate::id_format::id_counter_table_name(&t.name),
+            ));
         }
         if t.versioning.as_ref().is_some_and(|v| v.enabled) {
             out.push((schema_raw.clone(), format!("{}_history", t.name)));
@@ -1747,6 +1760,7 @@ fn generated_change_steps(
                 column_def_suffix(
                     &ColumnConfig {
                         generated: None,
+                        id_format: None,
                         ..new_col.clone()
                     },
                     dialect,
@@ -2325,6 +2339,13 @@ pub fn compute_migration_plan(
             risk: MigrationRisk::None,
             risk_detail: None,
         });
+        if cols.iter().any(|c| c.id_format.is_some()) {
+            steps.push(id_counter_table_step(
+                &schema,
+                &new_table.name,
+                "Create formatted-ID counter table",
+            ));
+        }
         if new_table.audit_log {
             let audit_ddl = audit_table_ddl(&schema, &new_table.name, cols, dialect);
             steps.push(MigrationStep {
@@ -2418,6 +2439,14 @@ pub fn compute_migration_plan(
                 .get(new_table.id.as_str())
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
+
+            if !table_has_id_format(old, &old_table.id) && table_has_id_format(new, &new_table.id) {
+                steps.push(id_counter_table_step(
+                    &schema,
+                    &new_table.name,
+                    "Enable formatted IDs: create counter table",
+                ));
+            }
 
             if !old_table.audit_log && new_table.audit_log {
                 let audit_ddl = audit_table_ddl(&schema, &new_table.name, cols, dialect);
@@ -3709,6 +3738,54 @@ fn companion_column_steps(
 /// Build CREATE TABLE DDL for the `{table}_audit` companion table.
 /// All source columns are replicated as nullable with no constraints, plus five audit metadata
 /// columns prepended: audit_id (PK), audit_action, audit_at, audit_by, changed_fields.
+/// Whether any column of `table_id` has an `id_format`.
+fn table_has_id_format(config: &FullConfig, table_id: &str) -> bool {
+    config
+        .columns
+        .iter()
+        .any(|c| c.table_id == table_id && c.id_format.is_some())
+}
+
+/// DDL for a table's formatted-ID counter companion, `{table}_id_counters` (see
+/// [`crate::id_format`]). `tenant_id` is `''` outside RLS so the key never contains NULL.
+fn id_counter_table_ddl(schema_name: &str, table_name: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {}.{} (\n  \
+         {} VARCHAR(255) NOT NULL DEFAULT '',\n  \
+         {} VARCHAR(255) NOT NULL,\n  \
+         {} VARCHAR(255) NOT NULL,\n  \
+         {} BIGINT NOT NULL,\n  \
+         PRIMARY KEY ({}, {}, {})\n)",
+        quote(schema_name),
+        quote(&crate::id_format::id_counter_table_name(table_name)),
+        quote("tenant_id"),
+        quote("column_name"),
+        quote("counter_key"),
+        quote("last_value"),
+        quote("tenant_id"),
+        quote("column_name"),
+        quote("counter_key"),
+    )
+}
+
+fn id_counter_table_step(schema: &str, table_name: &str, what: &str) -> MigrationStep {
+    let counters = crate::id_format::id_counter_table_name(table_name);
+    MigrationStep {
+        step: 0,
+        operation: MigrationOperation::CreateTable,
+        schema: schema.to_string(),
+        table: Some(counters.clone()),
+        object: counters.clone(),
+        object_type: "table".into(),
+        from_object: None,
+        description: format!("{}: \"{}\".\"{}\"", what, schema, counters),
+        ddl: Some(id_counter_table_ddl(schema, table_name)),
+        safety: MigrationSafety::Safe,
+        risk: MigrationRisk::None,
+        risk_detail: None,
+    }
+}
+
 fn audit_table_ddl(
     schema_name: &str,
     table_name: &str,
@@ -3804,6 +3881,7 @@ mod enum_recreate_tests {
             asset: None,
             extensible: false,
             generated: None,
+            id_format: None,
         }
     }
 
@@ -3958,6 +4036,7 @@ mod companion_sync_tests {
             asset: None,
             extensible: false,
             generated: None,
+            id_format: None,
         }
     }
 
@@ -4742,6 +4821,7 @@ mod generated_column_tests {
                 expression: e.into(),
                 expression_by_dialect: Default::default(),
             }),
+            id_format: None,
         }
     }
 

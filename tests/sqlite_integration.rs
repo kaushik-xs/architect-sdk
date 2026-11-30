@@ -17,7 +17,8 @@ use architect_sdk::{
     apply_migrations, compute_migration_plan,
     config::{
         ApiEntityConfig, ColumnConfig, ColumnTypeConfig, FullConfig, GeneratedColumnConfig,
-        PrimaryKeyConfig, SchemaConfig, TableConfig, ValidationRule, ViewColumnConfig, ViewConfig,
+        IdFormatConfig, PrimaryKeyConfig, SchemaConfig, TableConfig, ValidationRule,
+        ViewColumnConfig, ViewConfig,
     },
     db::active_dialect,
     ensure_sys_tables, execute_migration_plan, resolve,
@@ -71,6 +72,7 @@ fn notes_config() -> FullConfig {
                 asset: None,
                 extensible: false,
                 generated: None,
+                id_format: None,
             },
             ColumnConfig {
                 id: "c_notes_body".into(),
@@ -83,6 +85,7 @@ fn notes_config() -> FullConfig {
                 asset: None,
                 extensible: false,
                 generated: None,
+                id_format: None,
             },
         ],
         indexes: vec![],
@@ -154,6 +157,7 @@ fn users_config() -> FullConfig {
                 asset: None,
                 extensible: false,
                 generated: None,
+                id_format: None,
             },
             ColumnConfig {
                 id: "c_users_name".into(),
@@ -166,6 +170,7 @@ fn users_config() -> FullConfig {
                 asset: None,
                 extensible: false,
                 generated: None,
+                id_format: None,
             },
             ColumnConfig {
                 id: "c_users_email".into(),
@@ -178,6 +183,7 @@ fn users_config() -> FullConfig {
                 asset: None,
                 extensible: false,
                 generated: None,
+                id_format: None,
             },
         ],
         indexes: vec![],
@@ -350,6 +356,7 @@ fn notes_config_v2() -> FullConfig {
         asset: None,
         extensible: false,
         generated: None,
+        id_format: None,
     });
     cfg
 }
@@ -502,6 +509,7 @@ fn notes_with_generated_config() -> FullConfig {
             expression: "upper(body)".into(),
             expression_by_dialect: HashMap::new(),
         }),
+        id_format: None,
     });
     cfg
 }
@@ -584,6 +592,272 @@ async fn upgrade_adds_a_generated_column_to_a_populated_table() {
         .await
         .unwrap();
     assert_eq!(upper, "EXISTING");
+}
+
+/// `notes` plus `branch`, a NOT NULL `priority`, and `code` = `{col:branch}-{seq:3}`.
+fn notes_with_codes_config() -> FullConfig {
+    let mut cfg = notes_config();
+    let column = |id: &str, name: &str, ty: &str, nullable: bool| ColumnConfig {
+        id: id.into(),
+        table_id: "t_notes".into(),
+        name: name.into(),
+        type_: ColumnTypeConfig::Simple(ty.into()),
+        nullable,
+        default: None,
+        comment: None,
+        asset: None,
+        extensible: false,
+        generated: None,
+        id_format: None,
+    };
+    cfg.columns
+        .push(column("c_notes_branch", "branch", "text", true));
+    cfg.columns
+        .push(column("c_notes_priority", "priority", "integer", false));
+    cfg.columns.push(ColumnConfig {
+        id_format: Some(IdFormatConfig {
+            pattern: "{col:branch}-{seq:3}".into(),
+            utc_offset: None,
+        }),
+        ..column("c_notes_code", "code", "text", false)
+    });
+    cfg
+}
+
+fn note(branch: &str, priority: Option<i64>) -> HashMap<String, serde_json::Value> {
+    let mut body = HashMap::new();
+    body.insert("body".to_string(), json!("text"));
+    body.insert("branch".to_string(), json!(branch));
+    if let Some(p) = priority {
+        body.insert("priority".to_string(), json!(p));
+    }
+    body
+}
+
+#[tokio::test]
+async fn id_format_assigns_codes_per_counter_key() {
+    let pool = memory_pool().await;
+    let dialect = active_dialect();
+    let config = notes_with_codes_config();
+    apply_migrations(
+        &pool,
+        &config,
+        None,
+        None,
+        dialect.as_ref(),
+        &HashMap::new(),
+    )
+    .await
+    .expect("install");
+    let model = resolve(&config).unwrap();
+    let entity = model.entity_by_path.get("notes").unwrap();
+
+    let mut codes = Vec::new();
+    for branch in ["BLR", "BLR", "MAA", "BLR"] {
+        let mut body = note(branch, Some(1));
+        // A client-supplied code is ignored.
+        body.insert("code".to_string(), json!("HACK-1"));
+        let mut exec = TenantExecutor::pool(&pool, dialect.as_ref());
+        let row = CrudService::create(&mut exec, entity, &body, None, None, None, dialect.as_ref())
+            .await
+            .expect("create");
+        codes.push(row["code"].as_str().unwrap().to_string());
+    }
+    assert_eq!(codes, ["BLR-001", "BLR-002", "MAA-001", "BLR-003"]);
+
+    // Bulk create draws from the same counters.
+    let items = vec![note("MAA", Some(1)), note("BLR", Some(1))];
+    let mut exec = TenantExecutor::pool(&pool, dialect.as_ref());
+    let rows = CrudService::bulk_create(
+        &mut exec,
+        entity,
+        &items,
+        None,
+        None,
+        None,
+        dialect.as_ref(),
+    )
+    .await
+    .expect("bulk create");
+    let bulk: Vec<&str> = rows.iter().map(|r| r["code"].as_str().unwrap()).collect();
+    assert_eq!(bulk, ["MAA-002", "BLR-004"]);
+
+    // The code cannot be changed through update.
+    let id = rows[0]["id"].clone();
+    let mut patch = HashMap::new();
+    patch.insert("code".to_string(), json!("HACK-2"));
+    patch.insert("body".to_string(), json!("edited"));
+    let mut exec = TenantExecutor::pool(&pool, dialect.as_ref());
+    let updated = CrudService::update(&mut exec, entity, &id, &patch, None, None, dialect.as_ref())
+        .await
+        .expect("update")
+        .expect("row returned");
+    assert_eq!(updated["code"], json!("MAA-002"));
+}
+
+#[tokio::test]
+async fn id_format_failed_insert_gives_its_number_back() {
+    let pool = memory_pool().await;
+    let dialect = active_dialect();
+    let config = notes_with_codes_config();
+    apply_migrations(
+        &pool,
+        &config,
+        None,
+        None,
+        dialect.as_ref(),
+        &HashMap::new(),
+    )
+    .await
+    .expect("install");
+    let model = resolve(&config).unwrap();
+    let entity = model.entity_by_path.get("notes").unwrap();
+
+    // Missing NOT NULL `priority`: the insert fails after the counter was bumped.
+    let mut exec = TenantExecutor::pool(&pool, dialect.as_ref());
+    CrudService::create(
+        &mut exec,
+        entity,
+        &note("BLR", None),
+        None,
+        None,
+        None,
+        dialect.as_ref(),
+    )
+    .await
+    .expect_err("insert without priority must fail");
+
+    // Inside a bulk request the failing row's savepoint rolls back its bump. The pool path
+    // rolls back the whole request on any error, so run on a connection and look at the counter
+    // from the same transaction.
+    let mut tx = pool.begin().await.unwrap();
+    let items = vec![note("BLR", None)];
+    let mut exec = TenantExecutor::conn(&mut tx, dialect.as_ref());
+    let (_, errors) = CrudService::bulk_create_collecting(
+        &mut exec,
+        entity,
+        &items,
+        None,
+        None,
+        None,
+        dialect.as_ref(),
+    )
+    .await
+    .expect("bulk create collecting");
+    assert_eq!(errors.len(), 1);
+    let mut exec = TenantExecutor::conn(&mut tx, dialect.as_ref());
+    let row = CrudService::create(
+        &mut exec,
+        entity,
+        &note("BLR", Some(1)),
+        None,
+        None,
+        None,
+        dialect.as_ref(),
+    )
+    .await
+    .expect("create after failed bulk row");
+    assert_eq!(row["code"], json!("BLR-001"));
+    tx.rollback().await.unwrap();
+
+    let mut exec = TenantExecutor::pool(&pool, dialect.as_ref());
+    let row = CrudService::create(
+        &mut exec,
+        entity,
+        &note("BLR", Some(1)),
+        None,
+        None,
+        None,
+        dialect.as_ref(),
+    )
+    .await
+    .expect("create");
+    assert_eq!(row["code"], json!("BLR-001"));
+
+    // A missing `{col:branch}` value is a validation error.
+    let mut body = note("BLR", Some(1));
+    body.remove("branch");
+    let mut exec = TenantExecutor::pool(&pool, dialect.as_ref());
+    let err = CrudService::create(&mut exec, entity, &body, None, None, None, dialect.as_ref())
+        .await
+        .expect_err("missing branch");
+    assert!(err.to_string().contains("branch"), "{}", err);
+}
+
+#[tokio::test]
+async fn upgrade_adding_id_format_creates_the_counter_table() {
+    let pool = memory_pool().await;
+    let dialect = active_dialect();
+    let v1 = notes_config();
+    let v2 = notes_with_codes_config();
+    apply_migrations(&pool, &v1, None, None, dialect.as_ref(), &HashMap::new())
+        .await
+        .expect("install v1");
+
+    let plan = compute_migration_plan(&v1, &v2, None, None, dialect.as_ref(), &HashMap::new())
+        .expect("migration plan");
+    assert!(plan.steps.iter().any(|s| s.object == "notes_id_counters"));
+    execute_migration_plan(
+        &pool,
+        &pool,
+        &plan,
+        "mig-idf",
+        "pkg",
+        "t1",
+        Some("1.0.0"),
+        "2.0.0",
+        dialect.as_ref(),
+        false,
+    )
+    .await
+    .expect("upgrade");
+
+    let model = resolve(&v2).unwrap();
+    let entity = model.entity_by_path.get("notes").unwrap();
+    let mut exec = TenantExecutor::pool(&pool, dialect.as_ref());
+    let row = CrudService::create(
+        &mut exec,
+        entity,
+        &note("BLR", Some(1)),
+        None,
+        None,
+        None,
+        dialect.as_ref(),
+    )
+    .await
+    .expect("create after upgrade");
+    assert_eq!(row["code"], json!("BLR-001"));
+}
+
+/// A non-PK `serial` column gets its value from the sequence: the insert must omit it (binding
+/// NULL would violate the column's NOT NULL) and create requests must not require it.
+#[test]
+fn non_pk_serial_column_is_left_to_the_database() {
+    let mut cfg = notes_config();
+    cfg.columns.push(ColumnConfig {
+        id: "c_notes_seq_no".into(),
+        table_id: "t_notes".into(),
+        name: "seq_no".into(),
+        type_: ColumnTypeConfig::Simple("bigserial".into()),
+        nullable: false,
+        default: None,
+        comment: None,
+        asset: None,
+        extensible: false,
+        generated: None,
+        id_format: None,
+    });
+    let model = resolve(&cfg).unwrap();
+    let entity = model.entity_by_path.get("notes").unwrap();
+    let seq_no = entity.columns.iter().find(|c| c.name == "seq_no").unwrap();
+    assert!(seq_no.has_default);
+
+    let mut body = HashMap::new();
+    body.insert("body".to_string(), json!("hello"));
+    let dialect = active_dialect();
+    let q = architect_sdk::sql::insert(entity, &body, false, None, None, None, dialect.as_ref());
+    let insert_cols = q.sql.split("VALUES").next().unwrap();
+    assert!(!insert_cols.contains("seq_no"), "{}", q.sql);
 }
 
 // ── CrudService: notes (serial / integer PK) ─────────────────────────────────

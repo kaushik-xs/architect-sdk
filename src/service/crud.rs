@@ -156,6 +156,8 @@ impl CrudService {
     /// Insert one row; body may include or omit PK (if has default). Returns created row.
     /// When rls_tenant_id is Some (RLS strategy), tenant_id column is set automatically.
     /// When caller_user_id is Some, created_by is set to that value.
+    /// Formatted-ID (`id_format`) columns are assigned here, overriding any client value; their
+    /// counter bump runs in the insert's transaction (one is opened when given a pool).
     pub async fn create<'a>(
         executor: &mut TenantExecutor<'a>,
         entity: &ResolvedEntity,
@@ -165,6 +167,66 @@ impl CrudService {
         caller_user_id: Option<&str>,
         dialect: &dyn Dialect,
     ) -> Result<Value, AppError> {
+        let has_id_format = entity.columns.iter().any(|c| c.id_format.is_some());
+        if let (true, TenantExecutorInner::Pool(pool)) = (has_id_format, &executor.executor) {
+            let mut tx = pool.begin().await?;
+            let row = Self::create_inner(
+                &mut TenantExecutor::conn(&mut tx, dialect),
+                entity,
+                body,
+                schema_override,
+                rls_tenant_id,
+                caller_user_id,
+                dialect,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
+        Self::create_inner(
+            executor,
+            entity,
+            body,
+            schema_override,
+            rls_tenant_id,
+            caller_user_id,
+            dialect,
+        )
+        .await
+    }
+
+    async fn create_inner<'a>(
+        executor: &mut TenantExecutor<'a>,
+        entity: &ResolvedEntity,
+        body: &HashMap<String, Value>,
+        schema_override: Option<&str>,
+        rls_tenant_id: Option<&str>,
+        caller_user_id: Option<&str>,
+        dialect: &dyn Dialect,
+    ) -> Result<Value, AppError> {
+        let mut assigned: Option<HashMap<String, Value>> = None;
+        let now = chrono::Utc::now();
+        for c in &entity.columns {
+            let Some(pattern) = &c.id_format else {
+                continue;
+            };
+            // Column tokens read the client's body, never another server-assigned value.
+            let pending = pattern.render(now, body).map_err(AppError::Validation)?;
+            let seq = Self::next_id_counter(
+                executor,
+                entity,
+                schema_override,
+                rls_tenant_id,
+                &c.name,
+                &pending.counter_key(),
+            )
+            .await?;
+            assigned
+                .get_or_insert_with(|| body.clone())
+                .insert(c.name.clone(), Value::String(pending.finish(seq)));
+        }
+        let body = assigned.as_ref().unwrap_or(body);
+
         let include_pk = body.contains_key(&entity.pk_columns[0]);
         let q = insert(
             entity,
@@ -1020,6 +1082,48 @@ impl CrudService {
             TenantExecutorInner::Conn(ref mut conn) => query.fetch_all(&mut **conn).await?,
         };
         Ok(rows.iter().map(row_to_json).collect())
+    }
+
+    /// Bump the `{table}_id_counters` row for (tenant, column, counter key) and return its new
+    /// value. Must run inside the insert's transaction so a failed insert gives the number back.
+    async fn next_id_counter<'a>(
+        executor: &mut TenantExecutor<'a>,
+        entity: &ResolvedEntity,
+        schema_override: Option<&str>,
+        rls_tenant_id: Option<&str>,
+        column: &str,
+        counter_key: &str,
+    ) -> Result<i64, AppError> {
+        let schema = schema_override.unwrap_or(&entity.schema_name);
+        let counters = format!(
+            "\"{}\".\"{}\"",
+            schema.replace('"', "\"\""),
+            crate::id_format::id_counter_table_name(&entity.table_name).replace('"', "\"\"")
+        );
+        // Database-strategy tenants own their database; RLS tenants share the counter table.
+        let tenant = rls_tenant_id.unwrap_or("");
+        let statements = executor.dialect.id_counter_next_sql(&counters);
+        let (last, rest) = statements
+            .split_last()
+            .expect("id_counter_next_sql returns at least one statement");
+        for sql in rest {
+            tracing::debug!(sql = %sql, "query");
+            let q = sqlx::query(sql).bind(tenant).bind(column).bind(counter_key);
+            match executor.executor {
+                TenantExecutorInner::Pool(pool) => q.execute(pool).await?,
+                TenantExecutorInner::Conn(ref mut conn) => q.execute(&mut **conn).await?,
+            };
+        }
+        tracing::debug!(sql = %last, "query");
+        let q = sqlx::query_scalar::<_, i64>(last)
+            .bind(tenant)
+            .bind(column)
+            .bind(counter_key);
+        let value = match executor.executor {
+            TenantExecutorInner::Pool(pool) => q.fetch_one(pool).await?,
+            TenantExecutorInner::Conn(ref mut conn) => q.fetch_one(&mut **conn).await?,
+        };
+        Ok(value)
     }
 
     async fn execute_returning_one_exec<'a>(

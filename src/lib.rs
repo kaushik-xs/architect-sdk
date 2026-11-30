@@ -26,6 +26,7 @@ pub mod events;
 pub mod extensible_fields;
 pub mod extractors;
 pub mod handlers;
+pub mod id_format;
 pub mod middleware;
 pub mod migration;
 pub mod openapi;

@@ -201,6 +201,18 @@ impl Dialect for PostgresDialect {
         format!("ON CONFLICT ({}) DO UPDATE SET {}", cols, set_pairs)
     }
 
+    fn id_counter_next_sql(&self, qualified: &str) -> Vec<String> {
+        // Postgres needs the existing row qualified (`c.`) in DO UPDATE SET.
+        vec![format!(
+            "INSERT INTO {} AS c (\"tenant_id\", \"column_name\", \"counter_key\", \"last_value\") \
+             VALUES ($1, $2, $3, 1) \
+             ON CONFLICT (\"tenant_id\", \"column_name\", \"counter_key\") \
+             DO UPDATE SET \"last_value\" = c.\"last_value\" + 1 \
+             RETURNING \"last_value\"",
+            qualified
+        )]
+    }
+
     fn to_one_subquery(&self, col_exprs: &[String], from_clause: &str) -> String {
         let cols = col_exprs.join(", ");
         format!(

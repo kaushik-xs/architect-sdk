@@ -89,6 +89,7 @@ pub fn validate(config: &FullConfig) -> Result<(), ConfigError> {
         }
     }
     validate_generated_columns(config)?;
+    validate_id_format_columns(config)?;
 
     // Validate schema-qualified enum-typed columns. A column type like
     // `manufacturing_essential.material_unit` must reference an enum that this config actually
@@ -265,6 +266,80 @@ fn validate_generated_columns(config: &FullConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Formatted-ID columns: a valid pattern on a plain text column that nothing else writes, whose
+/// `{col:…}` tokens name client-supplied columns of the same table.
+fn validate_id_format_columns(config: &FullConfig) -> Result<(), ConfigError> {
+    let pk_by_table: HashMap<&str, Vec<&str>> = config
+        .tables
+        .iter()
+        .map(|t| {
+            let pk = match &t.primary_key {
+                PrimaryKeyConfig::Single(s) => vec![s.as_str()],
+                PrimaryKeyConfig::Composite(v) => v.iter().map(String::as_str).collect(),
+            };
+            (t.id.as_str(), pk)
+        })
+        .collect();
+    for c in &config.columns {
+        let Some(f) = &c.id_format else { continue };
+        let invalid = |msg: &str| {
+            ConfigError::Validation(format!(
+                "column '{}' (table '{}'): id_format {}",
+                c.name, c.table_id, msg
+            ))
+        };
+        let pattern = crate::id_format::IdPattern::parse(&f.pattern, f.utc_offset.as_deref())
+            .map_err(|e| invalid(&e))?;
+        let canonical = crate::db::parse_canonical(&c.type_);
+        if crate::db::type_category(&canonical) != crate::db::TypeCategory::Text {
+            return Err(invalid("requires a text column"));
+        }
+        if c.default.is_some() || c.generated.is_some() {
+            return Err(invalid(
+                "cannot be combined with a default or generated expression",
+            ));
+        }
+        if pk_by_table
+            .get(c.table_id.as_str())
+            .is_some_and(|pk| pk.contains(&c.name.as_str()))
+        {
+            return Err(invalid("cannot be part of the primary key"));
+        }
+        if c.asset.is_some() || c.extensible {
+            return Err(invalid("cannot be an asset or extensible column"));
+        }
+        for name in pattern.column_refs() {
+            let target = config
+                .columns
+                .iter()
+                .find(|o| o.table_id == c.table_id && o.name == name);
+            match target {
+                None => return Err(invalid(&format!("references unknown column '{}'", name))),
+                Some(o) if o.name == c.name || o.generated.is_some() || o.id_format.is_some() => {
+                    return Err(invalid(&format!(
+                        "cannot reference '{}': only client-supplied columns can be used",
+                        name
+                    )))
+                }
+                Some(_) => {}
+            }
+        }
+        // The server assigns the value after request validation, so a required rule would reject
+        // every create.
+        let required = config.api_entities.iter().any(|api| {
+            api.entity_id == c.table_id
+                && api
+                    .validation
+                    .get(&c.name)
+                    .is_some_and(|r| r.required == Some(true))
+        });
+        if required {
+            return Err(invalid("column cannot have a `required` validation rule"));
+        }
+    }
+    Ok(())
+}
+
 /// Operations a view may expose through `api_entities`.
 pub const VIEW_OPERATIONS: &[&str] = &["list", "read"];
 
@@ -426,6 +501,7 @@ mod tests {
             asset: None,
             extensible: false,
             generated: None,
+            id_format: None,
         }
     }
 
@@ -533,6 +609,102 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("primary key"));
+    }
+
+    // --- id_format columns ---
+
+    fn id_format(pattern: &str) -> Option<crate::config::types::IdFormatConfig> {
+        Some(crate::config::types::IdFormatConfig {
+            pattern: pattern.into(),
+            utc_offset: None,
+        })
+    }
+
+    #[test]
+    fn id_format_column_passes() {
+        let mut c = minimal_config();
+        c.columns.push(column("c2", "t1", "branch"));
+        c.columns.push(ColumnConfig {
+            id_format: id_format("{col:branch}-{YYYY}-{seq:5}"),
+            ..column("c3", "t1", "code")
+        });
+        assert!(validate(&c).is_ok());
+    }
+
+    #[test]
+    fn invalid_id_format_columns_fail() {
+        use crate::config::types::ColumnDefaultConfig;
+        let cases: Vec<(ColumnConfig, &str)> = vec![
+            (
+                ColumnConfig {
+                    id_format: id_format("INV-"),
+                    ..column("c2", "t1", "code")
+                },
+                "exactly one {seq}",
+            ),
+            (
+                ColumnConfig {
+                    id_format: id_format("{seq}"),
+                    type_: ColumnTypeConfig::Simple("integer".into()),
+                    ..column("c2", "t1", "code")
+                },
+                "text column",
+            ),
+            (
+                ColumnConfig {
+                    id_format: id_format("{seq}"),
+                    default: Some(ColumnDefaultConfig::Literal("'x'".into())),
+                    ..column("c2", "t1", "code")
+                },
+                "default or generated",
+            ),
+            (
+                ColumnConfig {
+                    id_format: id_format("{col:missing}-{seq}"),
+                    ..column("c2", "t1", "code")
+                },
+                "unknown column 'missing'",
+            ),
+            (
+                ColumnConfig {
+                    id_format: id_format("{col:code}-{seq}"),
+                    ..column("c2", "t1", "code")
+                },
+                "cannot reference 'code'",
+            ),
+        ];
+        for (col, expected) in cases {
+            let mut c = minimal_config();
+            c.columns.push(col);
+            let msg = validate(&c).unwrap_err().to_string();
+            assert!(
+                msg.contains(expected),
+                "{} does not mention {}",
+                msg,
+                expected
+            );
+        }
+
+        let mut c = minimal_config();
+        c.columns[0].id_format = id_format("{seq}");
+        assert!(validate(&c)
+            .unwrap_err()
+            .to_string()
+            .contains("primary key"));
+
+        let mut c = minimal_config();
+        c.columns.push(ColumnConfig {
+            id_format: id_format("{seq}"),
+            ..column("c2", "t1", "code")
+        });
+        c.api_entities[0].validation.insert(
+            "code".into(),
+            crate::config::ValidationRule {
+                required: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(validate(&c).unwrap_err().to_string().contains("required"));
     }
 
     // --- empty schemas ---
@@ -942,6 +1114,7 @@ mod view_validation_tests {
             asset: None,
             extensible: false,
             generated: None,
+            id_format: None,
         });
         assert!(err(&cfg).contains("already used"));
     }

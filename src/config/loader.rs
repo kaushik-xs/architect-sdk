@@ -101,12 +101,20 @@ pub fn resolve(config: &FullConfig) -> Result<ResolvedModel, ConfigError> {
                     name: c.name.clone(),
                     pk_type: if is_pk { Some(pk_type.clone()) } else { None },
                     nullable: c.nullable,
-                    has_default: c.default.is_some(),
+                    // Serial columns get their value from the sequence the DDL attaches.
+                    has_default: c.default.is_some()
+                        || matches!(
+                            canonical,
+                            crate::db::CanonicalType::Serial | crate::db::CanonicalType::BigSerial
+                        ),
                     pg_type,
                     is_asset,
                     asset_is_array,
                     asset_config: c.asset.clone(),
                     generated: c.generated.is_some(),
+                    id_format: c.id_format.as_ref().and_then(|f| {
+                        crate::id_format::IdPattern::parse(&f.pattern, f.utc_offset.as_deref()).ok()
+                    }),
                 }
             })
             .collect();
@@ -134,6 +142,7 @@ pub fn resolve(config: &FullConfig) -> Result<ResolvedModel, ConfigError> {
                     asset_is_array: false,
                     asset_config: None,
                     generated: false,
+                    id_format: None,
                 });
             }
         }
@@ -315,6 +324,7 @@ fn resolve_view_entity(
             asset_is_array: false,
             asset_config: None,
             generated: false,
+            id_format: None,
         })
         .collect();
     ResolvedEntity {
@@ -718,6 +728,7 @@ fn build_audit_columns(source_columns: &[ColumnInfo]) -> Vec<ColumnInfo> {
         asset_is_array: false,
         asset_config: None,
         generated: false,
+        id_format: None,
     });
     cols.push(ColumnInfo {
         name: "audit_action".to_string(),
@@ -729,6 +740,7 @@ fn build_audit_columns(source_columns: &[ColumnInfo]) -> Vec<ColumnInfo> {
         asset_is_array: false,
         asset_config: None,
         generated: false,
+        id_format: None,
     });
     cols.push(ColumnInfo {
         name: "audit_at".to_string(),
@@ -740,6 +752,7 @@ fn build_audit_columns(source_columns: &[ColumnInfo]) -> Vec<ColumnInfo> {
         asset_is_array: false,
         asset_config: None,
         generated: false,
+        id_format: None,
     });
     cols.push(ColumnInfo {
         name: "audit_by".to_string(),
@@ -751,6 +764,7 @@ fn build_audit_columns(source_columns: &[ColumnInfo]) -> Vec<ColumnInfo> {
         asset_is_array: false,
         asset_config: None,
         generated: false,
+        id_format: None,
     });
     cols.push(ColumnInfo {
         name: "changed_fields".to_string(),
@@ -762,6 +776,7 @@ fn build_audit_columns(source_columns: &[ColumnInfo]) -> Vec<ColumnInfo> {
         asset_is_array: false,
         asset_config: None,
         generated: false,
+        id_format: None,
     });
     for col in source_columns {
         cols.push(ColumnInfo {
@@ -774,6 +789,7 @@ fn build_audit_columns(source_columns: &[ColumnInfo]) -> Vec<ColumnInfo> {
             asset_is_array: col.asset_is_array,
             asset_config: col.asset_config.clone(),
             generated: false,
+            id_format: None,
         });
     }
     cols
