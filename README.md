@@ -508,6 +508,8 @@ X-Tenant-ID: acme
 
 Include multiple relationships: `?include=orders,payments`.
 
+**Self-referencing tables** (e.g. `locations.parent_id → locations.id`) expose `?include=parent` (the parent row) and `?include=children` (direct children, one level). `?include=locations` still works as an alias for `parent`. Only the table's first self-relationship gets these names. For the whole hierarchy nested at every depth, use `?tree=parentId` on the list endpoint instead.
+
 ### 9. Event Publishing (Decision Hub)
 
 Set `DECISION_HUB_URL`. The SDK publishes async events after every create, update, delete, and archive — fire-and-forget, never blocks the API caller.

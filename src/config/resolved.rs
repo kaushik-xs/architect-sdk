@@ -13,10 +13,12 @@ pub enum IncludeDirection {
     ToMany,
 }
 
-/// Spec for including a related entity in list/read responses. Name is the related entity's path_segment (e.g. "orders", "users").
+/// Spec for including a related entity in list/read responses. Name is the related entity's
+/// path_segment (e.g. "orders", "users"), except for a self-referencing relationship, which is
+/// exposed as "parent" / "children" (plus the path_segment as an alias for "parent").
 #[derive(Clone, Debug)]
 pub struct IncludeSpec {
-    /// API name for the include (path_segment of the related entity).
+    /// API name for the include (path_segment of the related entity, or parent/children).
     pub name: String,
     pub direction: IncludeDirection,
     /// Path segment of the related entity (for lookup in model).

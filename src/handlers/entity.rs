@@ -1420,8 +1420,13 @@ const TREE_DEFAULT_LIMIT: u32 = 1000;
 
 /// Validate `?tree=<parentColumn>` and return the camelCase `(pk, parent)` keys used to nest the
 /// response rows. The parent column must be a non-PK, non-sensitive column of a single-PK entity,
-/// and no column may already be exposed as `children`.
-fn resolve_tree_param(entity: &ResolvedEntity, tree: &str) -> Result<(String, String), AppError> {
+/// no column may already be exposed as `children`, and `include=children` (the self-relationship's
+/// to-many include) is rejected because the tree writes that key itself.
+fn resolve_tree_param(
+    entity: &ResolvedEntity,
+    tree: &str,
+    include_names: &[String],
+) -> Result<(String, String), AppError> {
     let parent_col = to_snake_case(tree.trim());
     let [pk] = entity.pk_columns.as_slice() else {
         return Err(AppError::BadRequest(
@@ -1452,6 +1457,12 @@ fn resolve_tree_param(entity: &ResolvedEntity, tree: &str) -> Result<(String, St
         return Err(AppError::BadRequest(format!(
             "tree: entity already has a '{}' column",
             TREE_CHILDREN_KEY
+        )));
+    }
+    if include_names.iter().any(|n| n == TREE_CHILDREN_KEY) {
+        return Err(AppError::BadRequest(format!(
+            "tree already nests '{}'; drop include={}",
+            TREE_CHILDREN_KEY, TREE_CHILDREN_KEY
         )));
     }
     Ok((to_camel_case(pk), to_camel_case(&parent_col)))
@@ -1812,7 +1823,7 @@ pub async fn list(
     }
     let tree_keys = tree_param
         .as_deref()
-        .map(|t| resolve_tree_param(&entity, t))
+        .map(|t| resolve_tree_param(&entity, t, &include_names))
         .transpose()?;
     if tree_keys.is_some() && limit.is_none() {
         limit = Some(TREE_DEFAULT_LIMIT);
@@ -3215,7 +3226,7 @@ pub async fn list_package(
     }
     let tree_keys = tree_param
         .as_deref()
-        .map(|t| resolve_tree_param(&entity, t))
+        .map(|t| resolve_tree_param(&entity, t, &include_names))
         .transpose()?;
     if tree_keys.is_some() && limit.is_none() {
         limit = Some(TREE_DEFAULT_LIMIT);

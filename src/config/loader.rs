@@ -526,6 +526,11 @@ fn apply_param_casts(sql: &str, casts_by_pos: &HashMap<usize, String>) -> String
     out
 }
 
+/// Include name for the parent row of a self-referencing relationship.
+pub const SELF_PARENT_INCLUDE: &str = "parent";
+/// Include name for the direct children of a self-referencing relationship.
+pub const SELF_CHILDREN_INCLUDE: &str = "children";
+
 fn build_includes_for_table(
     our_table_id: &str,
     relationships: &[RelationshipConfig],
@@ -533,7 +538,48 @@ fn build_includes_for_table(
     table_id_to_path: &HashMap<&str, &str>,
 ) -> Vec<IncludeSpec> {
     let mut includes = Vec::new();
+    let mut self_ref_seen = false;
     for rel in relationships {
+        // A self-referencing relationship (e.g. locations.parent_id → locations.id) would register
+        // both directions under the table's own path segment, and the to-many side could never be
+        // reached by name. Name them `parent` / `children` instead, and keep the path segment as an
+        // alias for `parent` (what `?include=<self>` returned before). Only the first
+        // self-relationship gets these names; later ones would clash, so they are not exposed.
+        if rel.from_table_id == our_table_id && rel.to_table_id == our_table_id {
+            if self_ref_seen {
+                tracing::warn!(
+                    table = %our_table_id,
+                    relationship = %rel.id,
+                    "only the first self-referencing relationship is exposed as parent/children includes"
+                );
+                continue;
+            }
+            let (Some(fk), Some(pk), Some(path)) = (
+                column_id_to_name.get(rel.from_column_id.as_str()),
+                column_id_to_name.get(rel.to_column_id.as_str()),
+                table_id_to_path.get(rel.to_table_id.as_str()),
+            ) else {
+                continue;
+            };
+            self_ref_seen = true;
+            let to_one = |name: &str| IncludeSpec {
+                name: name.to_string(),
+                direction: IncludeDirection::ToOne,
+                related_path_segment: path.to_string(),
+                our_key_column: fk.to_string(),
+                their_key_column: pk.to_string(),
+            };
+            includes.push(to_one(SELF_PARENT_INCLUDE));
+            includes.push(IncludeSpec {
+                name: SELF_CHILDREN_INCLUDE.to_string(),
+                direction: IncludeDirection::ToMany,
+                related_path_segment: path.to_string(),
+                our_key_column: pk.to_string(),
+                their_key_column: fk.to_string(),
+            });
+            includes.push(to_one(path));
+            continue;
+        }
         let from_col = column_id_to_name
             .get(rel.from_column_id.as_str())
             .map(|s| s.to_string());
@@ -1049,6 +1095,62 @@ mod tests {
             on_delete: None,
             name: None,
         }
+    }
+
+    fn spec<'a>(specs: &'a [IncludeSpec], name: &str) -> &'a IncludeSpec {
+        specs
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("include '{name}' missing"))
+    }
+
+    /// locations.parent_id → locations.id exposes `parent` (to-one), `children` (to-many) and the
+    /// path segment `locations` as an alias for `parent`.
+    #[test]
+    fn self_relationship_names_parent_children_and_alias() {
+        let col_name = HashMap::from([("c_parent", "parent_id"), ("c_pk", "id")]);
+        let table_to_path = HashMap::from([("t_loc", "locations")]);
+        let rels = vec![rel("r1", "t_loc", "c_parent", "t_loc", "c_pk")];
+
+        let specs = build_includes_for_table("t_loc", &rels, &col_name, &table_to_path);
+        assert_eq!(specs.len(), 3);
+
+        for name in ["parent", "locations"] {
+            let s = spec(&specs, name);
+            assert!(matches!(s.direction, IncludeDirection::ToOne));
+            assert_eq!(s.related_path_segment, "locations");
+            assert_eq!(s.our_key_column, "parent_id");
+            assert_eq!(s.their_key_column, "id");
+        }
+        let c = spec(&specs, "children");
+        assert!(matches!(c.direction, IncludeDirection::ToMany));
+        assert_eq!(c.related_path_segment, "locations");
+        assert_eq!(c.our_key_column, "id");
+        assert_eq!(c.their_key_column, "parent_id");
+    }
+
+    /// Only the first self-relationship is exposed; a second (e.g. manager_id) would clash.
+    /// Relationships to other tables are unaffected.
+    #[test]
+    fn second_self_relationship_is_skipped_other_tables_kept() {
+        let col_name = HashMap::from([
+            ("c_parent", "parent_id"),
+            ("c_alt", "alt_parent_id"),
+            ("c_pk", "id"),
+            ("c_site", "site_id"),
+            ("c_site_pk", "id"),
+        ]);
+        let table_to_path = HashMap::from([("t_loc", "locations"), ("t_site", "sites")]);
+        let rels = vec![
+            rel("r1", "t_loc", "c_parent", "t_loc", "c_pk"),
+            rel("r2", "t_loc", "c_alt", "t_loc", "c_pk"),
+            rel("r3", "t_loc", "c_site", "t_site", "c_site_pk"),
+        ];
+
+        let specs = build_includes_for_table("t_loc", &rels, &col_name, &table_to_path);
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["parent", "children", "locations", "sites"]);
+        assert_eq!(spec(&specs, "parent").our_key_column, "parent_id");
     }
 
     /// A cross-package FK (users in pkg A → orgs in pkg B) yields BOTH directions:
