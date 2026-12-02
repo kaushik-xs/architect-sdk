@@ -1411,6 +1411,139 @@ pub(crate) fn post_process_include_columns(
     }
 }
 
+/// Key under which `?tree=` nests each node's children.
+const TREE_CHILDREN_KEY: &str = "children";
+
+/// Default page size in `?tree=` mode when no `limit` is given: the list maximum, so a tree is
+/// not silently cut at the normal default of 100.
+const TREE_DEFAULT_LIMIT: u32 = 1000;
+
+/// Validate `?tree=<parentColumn>` and return the camelCase `(pk, parent)` keys used to nest the
+/// response rows. The parent column must be a non-PK, non-sensitive column of a single-PK entity,
+/// and no column may already be exposed as `children`.
+fn resolve_tree_param(entity: &ResolvedEntity, tree: &str) -> Result<(String, String), AppError> {
+    let parent_col = to_snake_case(tree.trim());
+    let [pk] = entity.pk_columns.as_slice() else {
+        return Err(AppError::BadRequest(
+            "tree requires an entity with a single-column primary key".into(),
+        ));
+    };
+    if !entity.columns.iter().any(|c| c.name == parent_col) {
+        return Err(AppError::BadRequest(format!(
+            "tree: unknown column '{}'",
+            tree.trim()
+        )));
+    }
+    if &parent_col == pk {
+        return Err(AppError::BadRequest(
+            "tree: parent column cannot be the primary key".into(),
+        ));
+    }
+    if entity.sensitive_columns.contains(&parent_col) || entity.sensitive_columns.contains(pk) {
+        return Err(AppError::BadRequest(
+            "tree: parent and primary key columns must not be sensitive".into(),
+        ));
+    }
+    if entity
+        .columns
+        .iter()
+        .any(|c| to_camel_case(&c.name) == TREE_CHILDREN_KEY)
+    {
+        return Err(AppError::BadRequest(format!(
+            "tree: entity already has a '{}' column",
+            TREE_CHILDREN_KEY
+        )));
+    }
+    Ok((to_camel_case(pk), to_camel_case(&parent_col)))
+}
+
+/// Nest flat rows into a forest by `parent_key` → `pk_key`, adding a `children` array to every node.
+///
+/// Rows whose parent is null, missing, or not in `rows` (e.g. filtered out or past the limit)
+/// become roots, so a filtered list still yields a usable tree. Row order is kept among roots and
+/// among siblings, so `sort=` applies per level. Cycles are broken at the first member in row
+/// order, which becomes a root. Every input row appears exactly once in the output.
+fn build_tree(rows: Vec<Value>, pk_key: &str, parent_key: &str) -> Vec<Value> {
+    fn key_of(v: &Value) -> Option<String> {
+        match v {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        }
+    }
+
+    let n = rows.len();
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(n);
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(k) = row.get(pk_key).and_then(key_of) {
+            index.entry(k).or_insert(i);
+        }
+    }
+
+    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut roots: Vec<usize> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let parent = row
+            .get(parent_key)
+            .and_then(key_of)
+            .and_then(|k| index.get(&k).copied());
+        match parent {
+            Some(p) if p != i => children_of[p].push(i),
+            _ => roots.push(i),
+        }
+    }
+
+    // Pre-order traversal over a spanning forest: each node is placed once, so an edge back to an
+    // already-placed node (a cycle) is dropped. Unreached nodes are cycle members; the first in
+    // row order is promoted to a root.
+    let mut placed = vec![false; n];
+    let mut kept: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preorder: Vec<usize> = Vec::with_capacity(n);
+    let mut final_roots: Vec<usize> = Vec::new();
+    let visit = |root: usize,
+                 placed: &mut Vec<bool>,
+                 kept: &mut Vec<Vec<usize>>,
+                 preorder: &mut Vec<usize>| {
+        placed[root] = true;
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            preorder.push(node);
+            for &c in children_of[node].iter().rev() {
+                if !placed[c] {
+                    placed[c] = true;
+                    kept[node].push(c);
+                    stack.push(c);
+                }
+            }
+            kept[node].reverse();
+        }
+    };
+    for &r in &roots {
+        final_roots.push(r);
+        visit(r, &mut placed, &mut kept, &mut preorder);
+    }
+    for i in 0..n {
+        if !placed[i] {
+            final_roots.push(i);
+            visit(i, &mut placed, &mut kept, &mut preorder);
+        }
+    }
+
+    // Children always follow their parent in pre-order, so building in reverse pre-order finishes
+    // every child before its parent takes it.
+    let mut slots: Vec<Option<Value>> = rows.into_iter().map(Some).collect();
+    for &node in preorder.iter().rev() {
+        let kids: Vec<Value> = kept[node].iter().filter_map(|&c| slots[c].take()).collect();
+        if let Some(Value::Object(map)) = slots[node].as_mut() {
+            map.insert(TREE_CHILDREN_KEY.to_string(), Value::Array(kids));
+        }
+    }
+    final_roots
+        .into_iter()
+        .filter_map(|r| slots[r].take())
+        .collect()
+}
+
 /// Attach related-entity data to rows. Modifies each row in place. resolved_includes from resolve_includes (so lock can be dropped before calling).
 async fn attach_includes<'a>(
     executor: &mut TenantExecutor<'a>,
@@ -1656,6 +1789,7 @@ pub async fn list(
     let mut sort_str: Option<String> = None;
     let mut sign_param: Option<String> = None;
     let mut sign_expires: u64 = 900;
+    let mut tree_param: Option<String> = None;
 
     for (k, v) in params {
         match k.as_str() {
@@ -1672,8 +1806,16 @@ pub async fn list(
             "sort" => sort_str = Some(v),
             "sign" => sign_param = Some(v),
             "sign_expires" => sign_expires = v.parse().unwrap_or(900),
+            "tree" => tree_param = Some(v),
             _ => {}
         }
+    }
+    let tree_keys = tree_param
+        .as_deref()
+        .map(|t| resolve_tree_param(&entity, t))
+        .transpose()?;
+    if tree_keys.is_some() && limit.is_none() {
+        limit = Some(TREE_DEFAULT_LIMIT);
     }
 
     let filter: Option<FilterNode> = filter_str.as_deref().map(parse_rsql).transpose()?;
@@ -1793,7 +1935,11 @@ pub async fn list(
         }
     }
 
+    // meta.count stays the number of rows fetched (every node), not the number of roots.
     let count = rows.len() as u64;
+    if let Some((pk_key, parent_key)) = &tree_keys {
+        rows = build_tree(rows, pk_key, parent_key);
+    }
     Ok((
         axum::http::StatusCode::OK,
         Json(crate::response::SuccessMany {
@@ -3047,6 +3193,7 @@ pub async fn list_package(
     let mut sort_str: Option<String> = None;
     let mut sign_param: Option<String> = None;
     let mut sign_expires: u64 = 900;
+    let mut tree_param: Option<String> = None;
     for (k, v) in params {
         match k.as_str() {
             "limit" => limit = v.parse().ok(),
@@ -3062,8 +3209,16 @@ pub async fn list_package(
             "sort" => sort_str = Some(v),
             "sign" => sign_param = Some(v),
             "sign_expires" => sign_expires = v.parse().unwrap_or(900),
+            "tree" => tree_param = Some(v),
             _ => {}
         }
+    }
+    let tree_keys = tree_param
+        .as_deref()
+        .map(|t| resolve_tree_param(&entity, t))
+        .transpose()?;
+    if tree_keys.is_some() && limit.is_none() {
+        limit = Some(TREE_DEFAULT_LIMIT);
     }
     let sign_cols: Option<HashSet<String>> = sign_param.as_deref().and_then(|s| {
         if s == "true" {
@@ -3164,7 +3319,11 @@ pub async fn list_package(
             sign_row_assets(&state, &entity, row, &sign_cols, sign_expires).await?;
         }
     }
+    // meta.count stays the number of rows fetched (every node), not the number of roots.
     let count = rows.len() as u64;
+    if let Some((pk_key, parent_key)) = &tree_keys {
+        rows = build_tree(rows, pk_key, parent_key);
+    }
     Ok((
         axum::http::StatusCode::OK,
         Json(crate::response::SuccessMany {
@@ -5029,5 +5188,112 @@ mod event_include_tests {
         let no_pk = serde_json::json!({ "name": "x" });
         assert!(event_include_ctx_for_row(Some(&base), &no_pk).is_none());
         assert!(event_include_ctx_for_row(None, &serde_json::json!({ "id": "ord_9" })).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+
+    fn ids(v: &[Value]) -> Vec<String> {
+        v.iter()
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn build_tree_nests_by_parent() {
+        let rows = vec![
+            serde_json::json!({ "id": "A", "name": "Plant", "parentId": null }),
+            serde_json::json!({ "id": "B", "name": "Line 1", "parentId": "A" }),
+            serde_json::json!({ "id": "C", "name": "Cell 1", "parentId": "B" }),
+            serde_json::json!({ "id": "D", "name": "Line 2", "parentId": "A" }),
+        ];
+        let tree = build_tree(rows, "id", "parentId");
+        assert_eq!(ids(&tree), vec!["A"]);
+        let a_kids = tree[0]["children"].as_array().unwrap();
+        assert_eq!(ids(a_kids), vec!["B", "D"]); // row order kept among siblings
+        assert_eq!(ids(a_kids[0]["children"].as_array().unwrap()), vec!["C"]);
+        assert_eq!(a_kids[1]["children"], serde_json::json!([]));
+        assert_eq!(a_kids[0]["name"], "Line 1"); // other fields kept
+    }
+
+    #[test]
+    fn build_tree_orphans_become_roots() {
+        // Parent "Z" is not in the result (filtered out / past the limit).
+        let rows = vec![
+            serde_json::json!({ "id": "B", "parentId": "Z" }),
+            serde_json::json!({ "id": "C", "parentId": "B" }),
+            serde_json::json!({ "id": "E" }),
+        ];
+        let tree = build_tree(rows, "id", "parentId");
+        assert_eq!(ids(&tree), vec!["B", "E"]);
+        assert_eq!(ids(tree[0]["children"].as_array().unwrap()), vec!["C"]);
+    }
+
+    #[test]
+    fn build_tree_child_before_parent_in_row_order() {
+        let rows = vec![
+            serde_json::json!({ "id": "B", "parentId": "A" }),
+            serde_json::json!({ "id": "A", "parentId": null }),
+        ];
+        let tree = build_tree(rows, "id", "parentId");
+        assert_eq!(ids(&tree), vec!["A"]);
+        assert_eq!(ids(tree[0]["children"].as_array().unwrap()), vec!["B"]);
+    }
+
+    #[test]
+    fn build_tree_integer_keys() {
+        let rows = vec![
+            serde_json::json!({ "id": 1, "parentId": null }),
+            serde_json::json!({ "id": 2, "parentId": 1 }),
+        ];
+        let tree = build_tree(rows, "id", "parentId");
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0]["children"][0]["id"], 2);
+    }
+
+    #[test]
+    fn build_tree_breaks_cycles_and_keeps_every_row() {
+        let rows = vec![
+            serde_json::json!({ "id": "S", "parentId": "S" }), // self-parent
+            serde_json::json!({ "id": "X", "parentId": "Y" }),
+            serde_json::json!({ "id": "Y", "parentId": "X" }),
+        ];
+        let tree = build_tree(rows, "id", "parentId");
+        // S is a root (self-loop); X is the first cycle member in row order, so it becomes a root.
+        assert_eq!(ids(&tree), vec!["S", "X"]);
+        assert_eq!(tree[0]["children"], serde_json::json!([]));
+        assert_eq!(ids(tree[1]["children"].as_array().unwrap()), vec!["Y"]);
+        assert_eq!(tree[1]["children"][0]["children"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn build_tree_deep_chain_does_not_recurse() {
+        let n = 20_000;
+        let rows: Vec<Value> = (0..n)
+            .map(|i| {
+                let parent = if i == 0 {
+                    Value::Null
+                } else {
+                    Value::String((i - 1).to_string())
+                };
+                serde_json::json!({ "id": i.to_string(), "parentId": parent })
+            })
+            .collect();
+        let mut tree = build_tree(rows, "id", "parentId");
+        assert_eq!(tree.len(), 1);
+        // Walk iteratively, then drop iteratively too (deep serde_json drop would recurse).
+        let mut depth = 0;
+        let mut node = tree.pop().unwrap();
+        loop {
+            depth += 1;
+            let next = node["children"].as_array_mut().unwrap().pop();
+            match next {
+                Some(c) => node = c,
+                None => break,
+            }
+        }
+        assert_eq!(depth, n);
     }
 }

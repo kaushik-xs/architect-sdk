@@ -236,6 +236,21 @@ fn list_operation(
                     .into(),
             ))))
             .build(),
+        ParameterBuilder::new()
+            .name("tree")
+            .parameter_in(ParameterIn::Query)
+            .required(Required::False)
+            .description(Some(
+                "Self-referencing parent column (e.g. parentId). Returns the rows nested by it: \
+                 each item gains a 'children' array; rows whose parent is null or not in the \
+                 result are roots. Defaults limit to 1000; meta.count is the total node count.",
+            ))
+            .schema(Some(RefOr::T(Schema::Object(
+                utoipa::openapi::schema::ObjectBuilder::new()
+                    .schema_type(SchemaType::new(Type::String))
+                    .into(),
+            ))))
+            .build(),
     ]);
     for col in &entity.columns {
         if entity.sensitive_columns.contains(&col.name) {
