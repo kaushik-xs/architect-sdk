@@ -251,6 +251,38 @@ fn list_operation(
                     .into(),
             ))))
             .build(),
+        ParameterBuilder::new()
+            .name("groupBy")
+            .parameter_in(ParameterIn::Query)
+            .required(Required::False)
+            .description(Some(
+                "Comma-separated columns to group by (e.g. status,customerId). Returns one row \
+                 per group with the group columns and the agg results (default agg: count). \
+                 q filters rows before grouping; sort, limit and offset apply to groups and sort \
+                 may name a group column or an aggregate (e.g. -count). Not combinable with \
+                 include, tree or sign.",
+            ))
+            .schema(Some(RefOr::T(Schema::Object(
+                utoipa::openapi::schema::ObjectBuilder::new()
+                    .schema_type(SchemaType::new(Type::String))
+                    .into(),
+            ))))
+            .build(),
+        ParameterBuilder::new()
+            .name("agg")
+            .parameter_in(ParameterIn::Query)
+            .required(Required::False)
+            .description(Some(
+                "Comma-separated aggregates: count, count:<col>, sum:<col>, avg:<col>, \
+                 min:<col>, max:<col>. Result keys are count and <fn><Col> (e.g. sumTotal). \
+                 Without groupBy, aggregates the whole filtered table into one row.",
+            ))
+            .schema(Some(RefOr::T(Schema::Object(
+                utoipa::openapi::schema::ObjectBuilder::new()
+                    .schema_type(SchemaType::new(Type::String))
+                    .into(),
+            ))))
+            .build(),
     ]);
     for col in &entity.columns {
         if entity.sensitive_columns.contains(&col.name) {

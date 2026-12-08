@@ -16,8 +16,8 @@ use crate::extractors::tenant::{ActAsTenant, TenantId};
 use crate::extractors::user::UserId;
 use crate::service::{CrudService, RequestValidator, TenantExecutor};
 use crate::sql::{
-    parse_rsql, parse_sort, select_history_by_version, select_history_list, FilterNode,
-    IncludeSelect,
+    parse_group_query, parse_rsql, parse_sort, select_history_by_version, select_history_list,
+    FilterNode, IncludeSelect,
 };
 use crate::state::AppState;
 use crate::storage::{compress, resolve_prefix, validate_asset_field};
@@ -1418,6 +1418,51 @@ const TREE_CHILDREN_KEY: &str = "children";
 /// not silently cut at the normal default of 100.
 const TREE_DEFAULT_LIMIT: u32 = 1000;
 
+/// `groupBy`/`agg` return aggregate rows, which have no primary key, related rows or asset
+/// columns, so they do not combine with `include`, `tree` or `sign`.
+fn reject_group_conflicts(
+    include_names: &[String],
+    tree: bool,
+    sign: bool,
+) -> Result<(), AppError> {
+    let clash = if !include_names.is_empty() {
+        Some("include")
+    } else if tree {
+        Some("tree")
+    } else if sign {
+        Some("sign")
+    } else {
+        None
+    };
+    match clash {
+        Some(p) => Err(AppError::BadRequest(format!(
+            "groupBy/agg cannot be combined with {}",
+            p
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Envelope for a grouped list: camelCase keys, `meta.count` = number of groups.
+fn grouped_response(
+    mut rows: Vec<Value>,
+) -> (
+    axum::http::StatusCode,
+    Json<crate::response::SuccessMany<Value>>,
+) {
+    for row in &mut rows {
+        value_keys_to_camel_case(row);
+    }
+    let count = rows.len() as u64;
+    (
+        axum::http::StatusCode::OK,
+        Json(crate::response::SuccessMany {
+            data: rows,
+            meta: crate::response::MetaCount { count },
+        }),
+    )
+}
+
 /// Validate `?tree=<parentColumn>` and return the camelCase `(pk, parent)` keys used to nest the
 /// response rows. The parent column must be a non-PK, non-sensitive column of a single-PK entity,
 /// no column may already be exposed as `children`, and `include=children` (the self-relationship's
@@ -1801,6 +1846,8 @@ pub async fn list(
     let mut sign_param: Option<String> = None;
     let mut sign_expires: u64 = 900;
     let mut tree_param: Option<String> = None;
+    let mut group_by_param: Option<String> = None;
+    let mut agg_param: Option<String> = None;
 
     for (k, v) in params {
         match k.as_str() {
@@ -1818,8 +1865,19 @@ pub async fn list(
             "sign" => sign_param = Some(v),
             "sign_expires" => sign_expires = v.parse().unwrap_or(900),
             "tree" => tree_param = Some(v),
+            "groupBy" | "group_by" => group_by_param = Some(v),
+            "agg" => agg_param = Some(v),
             _ => {}
         }
+    }
+    let group = parse_group_query(
+        &entity,
+        group_by_param.as_deref(),
+        agg_param.as_deref(),
+        state.dialect.name() == "postgres",
+    )?;
+    if group.is_some() {
+        reject_group_conflicts(&include_names, tree_param.is_some(), sign_param.is_some())?;
     }
     let tree_keys = tree_param
         .as_deref()
@@ -1888,6 +1946,25 @@ pub async fn list(
         .collect();
 
     let ext_registry = load_extensible_registry(&state, &entity, tenant_id_opt.as_deref()).await?;
+
+    if let Some(group) = &group {
+        let sort = group.resolve_sort(&sort)?;
+        let rows = CrudService::list_grouped(
+            &mut executor,
+            &entity,
+            group,
+            filter.as_ref(),
+            &sort,
+            limit,
+            offset,
+            &filter_include_selects,
+            schema_override,
+            state.dialect.as_ref(),
+            ext_registry.as_ref(),
+        )
+        .await?;
+        return Ok(grouped_response(rows));
+    }
 
     let mut rows = if include_names.is_empty() {
         CrudService::list(
@@ -3205,6 +3282,8 @@ pub async fn list_package(
     let mut sign_param: Option<String> = None;
     let mut sign_expires: u64 = 900;
     let mut tree_param: Option<String> = None;
+    let mut group_by_param: Option<String> = None;
+    let mut agg_param: Option<String> = None;
     for (k, v) in params {
         match k.as_str() {
             "limit" => limit = v.parse().ok(),
@@ -3221,8 +3300,19 @@ pub async fn list_package(
             "sign" => sign_param = Some(v),
             "sign_expires" => sign_expires = v.parse().unwrap_or(900),
             "tree" => tree_param = Some(v),
+            "groupBy" | "group_by" => group_by_param = Some(v),
+            "agg" => agg_param = Some(v),
             _ => {}
         }
+    }
+    let group = parse_group_query(
+        &entity,
+        group_by_param.as_deref(),
+        agg_param.as_deref(),
+        state.dialect.name() == "postgres",
+    )?;
+    if group.is_some() {
+        reject_group_conflicts(&include_names, tree_param.is_some(), sign_param.is_some())?;
     }
     let tree_keys = tree_param
         .as_deref()
@@ -3275,6 +3365,25 @@ pub async fn list_package(
         .collect();
 
     let ext_registry = load_extensible_registry(&state, &entity, tenant_id_opt.as_deref()).await?;
+
+    if let Some(group) = &group {
+        let sort = group.resolve_sort(&sort)?;
+        let rows = CrudService::list_grouped(
+            &mut executor,
+            &entity,
+            group,
+            filter.as_ref(),
+            &sort,
+            limit,
+            offset,
+            &filter_include_selects,
+            schema_override,
+            state.dialect.as_ref(),
+            ext_registry.as_ref(),
+        )
+        .await?;
+        return Ok(grouped_response(rows));
+    }
 
     let mut rows = if include_names.is_empty() {
         CrudService::list(

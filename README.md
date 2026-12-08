@@ -728,6 +728,19 @@ Each route also has a **package-scoped** form under `/api/v1/package/:package_id
 | `limit` | Page size (default 10) | `50` |
 | `offset` | Skip N records (default 0) | `100` |
 | `include` | Comma-separated related entity path segments | `orders,payments` |
+| `tree` | Self-referencing parent column; nests rows into a `children` tree | `parentId` |
+| `groupBy` | Comma-separated columns to group by; returns one row per group | `status,customerId` |
+| `agg` | Aggregates: `count`, `count:<col>`, `sum:<col>`, `avg:<col>`, `min:<col>`, `max:<col>` (default `count`) | `count,sum:total` |
+
+**Grouping / aggregates.** `GET /api/v1/orders?groupBy=status&agg=count,sum:total&sort=-sumTotal` returns
+
+```json
+{ "data": [ { "status": "paid", "count": 12, "sumTotal": 340.5 },
+            { "status": "pending", "count": 3, "sumTotal": 41 } ],
+  "meta": { "count": 2 } }
+```
+
+Aggregate keys are `count` for `count`, otherwise `<fn><Column>` (`sumTotal`, `countEmail`, `maxCreatedAt`). `q` filters rows before grouping (dotted relation filters work); `sort`, `limit` (default 100, max 1000) and `offset` apply to the groups, and `sort` may only name a group column or an aggregate. With no `sort`, groups are ordered by the group columns. `agg` without `groupBy` aggregates the whole filtered table into one row (e.g. `?agg=count,avg:total&q=status==paid`). `sum`/`avg` need a numeric column; `min`/`max` reject boolean, uuid, JSON, bytes and array columns; sensitive columns are not allowed anywhere. Can't be combined with `include`, `tree` or `sign` (400). Needs the same `read` operation and `get` permission as a plain list. There is no `HAVING` or date bucketing — use a saved query or a view for those.
 
 Both `q` and `sort` also accept **extensible-field** keys via the `<column>.<key>` syntax (e.g. `q=attributes.warrantyMonths=ge=12`, `sort=-attributes.warrantyMonths`) when the column is declared `extensible` and the key is in the tenant's registry. See [Extensible Fields](#11-extensible-fields-per-tenant-custom-fields).
 

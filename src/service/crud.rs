@@ -7,8 +7,9 @@ use crate::error::AppError;
 use crate::extensible_fields::ExtensibleRegistry;
 use crate::sql::{
     archive, coerce_json_value_for_pg_array, delete, insert, insert_history_snapshot,
-    prune_history, select_by_column_in, select_by_id, select_list, select_list_with_includes,
-    unarchive, update, BindValue, FilterNode, IncludeSelect, QueryBuf, SortSpec,
+    prune_history, select_by_column_in, select_by_id, select_grouped, select_list,
+    select_list_with_includes, unarchive, update, BindValue, FilterNode, GroupQuery, IncludeSelect,
+    QueryBuf, SortSpec,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -89,6 +90,45 @@ impl CrudService {
             registry,
         )?;
         Self::query_many_exec(executor, &q.sql, &q.params).await
+    }
+
+    /// Grouped list (`?groupBy=` / `?agg=`): one row per group with its aggregates.
+    /// `sort` must already be resolved by [`GroupQuery::resolve_sort`]. Same limit rules as
+    /// [`Self::list`] (default 100, max 1000), applied to groups.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_grouped<'a>(
+        executor: &mut TenantExecutor<'a>,
+        entity: &ResolvedEntity,
+        group: &GroupQuery,
+        filter: Option<&FilterNode>,
+        sort: &[SortSpec],
+        limit: Option<u32>,
+        offset: Option<u32>,
+        filter_includes: &[IncludeSelect<'_>],
+        schema_override: Option<&str>,
+        dialect: &dyn Dialect,
+        registry: Option<&ExtensibleRegistry>,
+    ) -> Result<Vec<Value>, AppError> {
+        const DEFAULT_LIMIT: u32 = 100;
+        let limit = limit.unwrap_or(DEFAULT_LIMIT).min(1000);
+        let offset = offset.unwrap_or(0);
+        let q = select_grouped(
+            entity,
+            group,
+            filter,
+            sort,
+            Some(limit),
+            Some(offset),
+            filter_includes,
+            schema_override,
+            dialect,
+            registry,
+        )?;
+        let mut rows = Self::query_many_exec(executor, &q.sql, &q.params).await?;
+        for row in &mut rows {
+            crate::sql::aggregate::normalize_aggregate_numbers(row, group);
+        }
+        Ok(rows)
     }
 
     /// List rows with includes in a single query (scalar subqueries with json_agg/row_to_json). Returns rows with include keys already set (JSON).

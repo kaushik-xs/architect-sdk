@@ -386,6 +386,84 @@ async fn id_format_end_to_end_over_http() {
         assert_eq!(codes, expected, "{}", tenant);
     }
 
+    // ── grouped lists (?groupBy= / ?agg=) on both strategies ─────────────────
+    let get = |path: String, tenant: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header("X-Tenant-ID", tenant)
+                .body(Body::empty())
+                .unwrap();
+            send(&app, req).await
+        }
+    };
+    let base = "/api/v1/package/idf/invoices";
+    let (status, body) = get(
+        format!(
+            "{}?groupBy=branch&agg=count,sum:amount,max:amount&sort=-count,branch",
+            base
+        ),
+        "t_db",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", body);
+    assert_eq!(
+        body,
+        json!({ "data": [
+            { "branch": "PAR", "count": 25, "sumAmount": 25, "maxAmount": 1 },
+            { "branch": "BLK", "count": 2, "sumAmount": 3, "maxAmount": 2 },
+            { "branch": "BLR", "count": 2, "sumAmount": 7, "maxAmount": 6 },
+            { "branch": "GAP", "count": 1, "sumAmount": 1, "maxAmount": 1 },
+            { "branch": "MAA", "count": 1, "sumAmount": 1, "maxAmount": 1 },
+            { "branch": "OLD", "count": 1, "sumAmount": 1, "maxAmount": 1 },
+        ], "meta": { "count": 6 } })
+    );
+    // q filters rows before grouping; limit applies to groups.
+    let (status, body) = get(format!("{}?groupBy=branch&q=amount=gt=1", base), "t_db").await;
+    assert_eq!(status, StatusCode::OK, "{}", body);
+    assert_eq!(
+        body["data"],
+        json!([{ "branch": "BLK", "count": 1 }, { "branch": "BLR", "count": 1 }])
+    );
+    let (_, body) = get(format!("{}?groupBy=branch&limit=2&offset=1", base), "t_db").await;
+    assert_eq!(
+        body["data"],
+        json!([{ "branch": "BLR", "count": 2 }, { "branch": "GAP", "count": 1 }])
+    );
+    // RLS path: agg without groupBy is one whole-table row over exactly the rows a plain list
+    // sees. (A superuser test role bypasses RLS policies, so isolation itself isn't asserted.)
+    let (status, list) = get(format!("{}?limit=1000", base), "t_rls_a").await;
+    assert_eq!(status, StatusCode::OK, "{}", list);
+    let rows = list["data"].as_array().unwrap();
+    let total: i64 = rows.iter().map(|r| r["amount"].as_i64().unwrap()).sum();
+    let (status, body) = get(format!("{}?agg=count,sum:amount", base), "t_rls_a").await;
+    assert_eq!(status, StatusCode::OK, "{}", body);
+    assert_eq!(
+        body["data"],
+        json!([{ "count": rows.len(), "sumAmount": total }])
+    );
+    // AVG of whole numbers that averages to a whole number comes back as an integer.
+    let (_, body) = get(
+        format!("{}?groupBy=branch&agg=avg:amount&q=branch==PAR", base),
+        "t_rls_a",
+    )
+    .await;
+    assert_eq!(body["data"], json!([{ "branch": "PAR", "avgAmount": 1 }]));
+    // Bad requests.
+    for query in [
+        "groupBy=nope",
+        "groupBy=branch&include=x",
+        "groupBy=branch&tree=branch",
+        "groupBy=branch&sort=amount",
+        "agg=sum:branch",
+        "agg=median:amount",
+    ] {
+        let (status, body) = get(format!("{}?{}", base, query), "t_db").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}: {}", query, body);
+    }
+
     // ── uninstall reverts every tenant database ──────────────────────────────
     // Sent as the Database tenant, it must still clean the shared RLS database (and vice versa).
     let req = Request::builder()

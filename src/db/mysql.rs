@@ -271,6 +271,10 @@ impl Dialect for MySqlDialect {
         "CAST(NULL AS CHAR)"
     }
 
+    fn aggregate_text_expr(&self, expr: &str) -> String {
+        format!("CAST({} AS CHAR)", expr)
+    }
+
     fn id_counter_next_sql(&self, qualified: &str) -> Vec<String> {
         // No RETURNING: bump, then read back. The upsert holds the row lock until the
         // surrounding transaction ends, so the read sees this bump only.

@@ -325,6 +325,13 @@ pub trait Dialect: Send + Sync + 'static {
         "CAST(NULL AS TEXT)"
     }
 
+    /// `expr` cast to text, for aggregate results (`SUM`/`AVG`, `MIN`/`MAX` of numeric, enum or
+    /// time columns) that the row decoder cannot read natively. The decoder turns numeric text
+    /// back into a JSON number.
+    fn aggregate_text_expr(&self, expr: &str) -> String {
+        format!("CAST({} AS TEXT)", expr)
+    }
+
     /// Statements that bump a formatted-ID counter in `qualified` (a `{table}_id_counters`
     /// table) and read its new value. Every statement binds the same three parameters —
     /// tenant id, column name, counter key — and the last one returns the new `last_value`.

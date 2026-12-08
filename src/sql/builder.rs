@@ -1,9 +1,10 @@
 //! Builds parameterized INSERT, SELECT, UPDATE, DELETE from resolved entity.
 
-use crate::config::{IncludeDirection, PkType, ResolvedEntity};
+use crate::config::{ColumnInfo, IncludeDirection, PkType, ResolvedEntity};
 use crate::db::{type_category_from_cast, CanonicalType, Dialect, TypeCategory};
 use crate::error::AppError;
 use crate::extensible_fields::ExtensibleRegistry;
+use crate::sql::aggregate::{AggFn, GroupQuery};
 use crate::sql::rsql::{FilterNode, RsqlOp, SortSpec};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -55,12 +56,7 @@ fn select_column_list(entity: &ResolvedEntity) -> String {
         .iter()
         .map(|c| {
             let q = quoted(&c.name);
-            let pg_type = c.pg_type.as_deref().unwrap_or("");
-            if pg_type.contains('.')
-                || pg_type == "numeric"
-                || pg_type == "time"
-                || pg_type == "timetz"
-            {
+            if selects_as_text(c) {
                 format!("{}::text", q)
             } else {
                 q
@@ -68,6 +64,13 @@ fn select_column_list(entity: &ResolvedEntity) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Whether a column is read as text: custom enums (schema.typename), numeric, time and timetz
+/// have no native sqlx decoding in the row decoder.
+fn selects_as_text(c: &ColumnInfo) -> bool {
+    let pg_type = c.pg_type.as_deref().unwrap_or("");
+    pg_type.contains('.') || pg_type == "numeric" || pg_type == "time" || pg_type == "timetz"
 }
 
 /// Resolve schema: override if present, else entity's schema.
@@ -781,6 +784,143 @@ pub fn select_list(
     Ok(q)
 }
 
+/// Grouped list for `?groupBy=` / `?agg=`: `SELECT <groups>, <aggregates> FROM t main
+/// [WHERE <q>] [GROUP BY <groups>] ORDER BY … LIMIT … OFFSET …`.
+///
+/// `group` must come from [`crate::sql::parse_group_query`] (every name already checked against
+/// config) and `sort` from [`GroupQuery::resolve_sort`]. ORDER BY uses the raw column or
+/// aggregate expression, not the (possibly text-cast) output column, so numbers sort as numbers.
+/// With no sort, rows are ordered by the group columns.
+#[allow(clippy::too_many_arguments)]
+pub fn select_grouped(
+    entity: &ResolvedEntity,
+    group: &GroupQuery,
+    filter: Option<&FilterNode>,
+    sort: &[SortSpec],
+    limit: Option<u32>,
+    offset: Option<u32>,
+    filter_includes: &[IncludeSelect<'_>],
+    schema_override: Option<&str>,
+    dialect: &dyn Dialect,
+    registry: Option<&ExtensibleRegistry>,
+) -> Result<QueryBuf, AppError> {
+    const MAIN_ALIAS: &str = "main";
+    let main_qualifier = format!("{}.", MAIN_ALIAS);
+    let mut q = QueryBuf::new();
+    let schema = resolve_schema(entity, schema_override);
+    let table = qualified_table(schema, &entity.table_name);
+
+    let column = |name: &str| -> Result<&ColumnInfo, AppError> {
+        entity
+            .columns
+            .iter()
+            .find(|c| c.name == name)
+            .ok_or_else(|| AppError::BadRequest(format!("unknown column '{}'", name)))
+    };
+    let main_col = |name: &str| format!("{}{}", main_qualifier, quoted(name));
+
+    let mut select_parts: Vec<String> = Vec::new();
+    let mut group_exprs: Vec<String> = Vec::new();
+    for g in &group.group_by {
+        let c = column(g)?;
+        let expr = main_col(g);
+        let out = if selects_as_text(c) {
+            dialect.aggregate_text_expr(&expr)
+        } else {
+            expr.clone()
+        };
+        select_parts.push(format!("{} AS {}", out, quoted(g)));
+        group_exprs.push(expr);
+    }
+
+    // Raw aggregate expression per alias, reused by ORDER BY.
+    let mut agg_exprs: Vec<(&str, String)> = Vec::new();
+    for a in &group.aggregates {
+        let (expr, as_text) = match &a.column {
+            None => ("COUNT(*)".to_string(), false),
+            Some(col) => {
+                let c = column(col)?;
+                let expr = format!("{}({})", a.func.sql_name(), main_col(col));
+                let as_text = match a.func {
+                    AggFn::Count => false,
+                    AggFn::Sum | AggFn::Avg => true,
+                    AggFn::Min | AggFn::Max => selects_as_text(c),
+                };
+                (expr, as_text)
+            }
+        };
+        let out = if as_text {
+            dialect.aggregate_text_expr(&expr)
+        } else {
+            expr.clone()
+        };
+        select_parts.push(format!("{} AS {}", out, quoted(&a.alias)));
+        agg_exprs.push((a.alias.as_str(), expr));
+    }
+
+    let where_clause = match filter {
+        Some(node) => {
+            let frag = rsql_to_sql(
+                node,
+                entity,
+                &mut q,
+                Some(&main_qualifier),
+                filter_includes,
+                schema_override,
+                dialect,
+                registry,
+            )?;
+            format!(" WHERE {}", frag)
+        }
+        None => String::new(),
+    };
+    let group_clause = if group_exprs.is_empty() {
+        String::new()
+    } else {
+        format!(" GROUP BY {}", group_exprs.join(", "))
+    };
+
+    let mut order_parts: Vec<String> = Vec::new();
+    for s in sort {
+        let expr = if group.group_by.contains(&s.field) {
+            main_col(&s.field)
+        } else if let Some((_, e)) = agg_exprs.iter().find(|(alias, _)| *alias == s.field) {
+            e.clone()
+        } else {
+            return Err(AppError::BadRequest(format!(
+                "sort: '{}' is not a groupBy column or aggregate",
+                s.field
+            )));
+        };
+        order_parts.push(format!("{} {}", expr, if s.desc { "DESC" } else { "ASC" }));
+    }
+    if order_parts.is_empty() {
+        order_parts = group_exprs.iter().map(|e| format!("{} ASC", e)).collect();
+    }
+    let order_clause = if order_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", order_parts.join(", "))
+    };
+    let limit_clause = limit
+        .map(|n| format!(" LIMIT {}", n.min(1000)))
+        .unwrap_or_default();
+    let offset_clause = offset.map(|n| format!(" OFFSET {}", n)).unwrap_or_default();
+
+    q.sql = format!(
+        "SELECT {} FROM {} {}{}{}{}{}{}",
+        select_parts.join(", "),
+        table,
+        MAIN_ALIAS,
+        where_clause,
+        group_clause,
+        order_clause,
+        limit_clause,
+        offset_clause
+    );
+    Ok(q)
+}
+
 /// SELECT * FROM entity WHERE column IN ($1, $2, ...) ORDER BY pk. Used for batch-fetching related rows (to_many or to_one by key).
 pub fn select_by_column_in(
     entity: &ResolvedEntity,
@@ -1374,6 +1514,111 @@ mod versioning_tests {
             id_format: None,
         });
         entity
+    }
+
+    fn entity_with_amount() -> ResolvedEntity {
+        let mut entity = make_entity();
+        entity.columns.push(ColumnInfo {
+            name: "amount".into(),
+            pk_type: None,
+            nullable: true,
+            has_default: false,
+            pg_type: Some("numeric".into()),
+            is_asset: false,
+            asset_is_array: false,
+            asset_config: None,
+            generated: false,
+            id_format: None,
+        });
+        entity
+    }
+
+    #[test]
+    fn select_grouped_builds_group_by_with_aggregates() {
+        let entity = entity_with_amount();
+        let group = crate::sql::parse_group_query(
+            &entity,
+            Some("name"),
+            Some("count,sum:amount,max:updatedAt"),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let filter = crate::sql::parse_rsql("name!=bob").unwrap();
+        let sort = group
+            .resolve_sort(&crate::sql::parse_sort("-sumAmount"))
+            .unwrap();
+        let q = select_grouped(
+            &entity,
+            &group,
+            Some(&filter),
+            &sort,
+            Some(50),
+            Some(10),
+            &[],
+            None,
+            &PgDialect,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT main.\"name\" AS \"name\", COUNT(*) AS \"count\", \
+             CAST(SUM(main.\"amount\") AS TEXT) AS \"sum_amount\", \
+             MAX(main.\"updated_at\") AS \"max_updated_at\" \
+             FROM \"myschema\".\"users\" main WHERE main.\"name\" != $1 \
+             GROUP BY main.\"name\" ORDER BY SUM(main.\"amount\") DESC LIMIT 50 OFFSET 10"
+        );
+        assert_eq!(q.params, vec![Value::String("bob".into())]);
+    }
+
+    #[test]
+    fn select_grouped_defaults_to_group_order_and_whole_table_aggregate() {
+        let entity = entity_with_amount();
+        let group = crate::sql::parse_group_query(&entity, Some("name"), None, true)
+            .unwrap()
+            .unwrap();
+        let q = select_grouped(
+            &entity,
+            &group,
+            None,
+            &[],
+            None,
+            None,
+            &[],
+            None,
+            &PgDialect,
+            None,
+        )
+        .unwrap();
+        assert!(
+            q.sql
+                .ends_with("GROUP BY main.\"name\" ORDER BY main.\"name\" ASC"),
+            "{}",
+            q.sql
+        );
+
+        let total = crate::sql::parse_group_query(&entity, None, Some("avg:amount"), true)
+            .unwrap()
+            .unwrap();
+        let q = select_grouped(
+            &entity,
+            &total,
+            None,
+            &[],
+            None,
+            None,
+            &[],
+            None,
+            &PgDialect,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT CAST(AVG(main.\"amount\") AS TEXT) AS \"avg_amount\" \
+             FROM \"myschema\".\"users\" main"
+        );
     }
 
     #[test]
