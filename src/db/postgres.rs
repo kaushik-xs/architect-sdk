@@ -375,6 +375,23 @@ impl Dialect for PostgresDialect {
         ))
     }
 
+    fn introspect_unique_constraints_sql(&self, schema: &str) -> Option<String> {
+        // contype 'u' only: standalone unique indexes (`indexes` config) are not constraints
+        // and are never matched here.
+        Some(format!(
+            "SELECT t.relname::text, con.conname::text, \
+                    string_agg(a.attname::text, ',' ORDER BY k.ord)::text \
+             FROM pg_constraint con \
+             JOIN pg_class t ON t.oid = con.conrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) \
+             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
+             WHERE n.nspname = '{}' AND con.contype = 'u' \
+             GROUP BY t.relname, con.conname",
+            escape_literal(schema)
+        ))
+    }
+
     fn create_view_sql(&self, qualified: &str, body: &str) -> String {
         // security_invoker (PostgreSQL 15+) makes the base tables' RLS policies apply to the
         // caller; without it a view runs with its owner's rights and bypasses RLS.

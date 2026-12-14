@@ -210,6 +210,39 @@ pub trait Dialect: Send + Sync + 'static {
         None
     }
 
+    // ── Table-level unique constraints ────────────────────────────────────────
+
+    /// Statement adding a named `UNIQUE (columns)` constraint to an existing table.
+    fn add_unique_constraint_sql(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+        columns: &[String],
+    ) -> String {
+        format!(
+            "ALTER TABLE {}.{} ADD CONSTRAINT {} UNIQUE ({})",
+            self.quote_ident(schema),
+            self.quote_ident(table),
+            self.quote_ident(name),
+            columns
+                .iter()
+                .map(|c| self.quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    /// Statement dropping the unique constraint `name` from a table.
+    fn drop_unique_constraint_sql(&self, schema: &str, table: &str, name: &str) -> String {
+        format!(
+            "ALTER TABLE {}.{} DROP CONSTRAINT IF EXISTS {}",
+            self.quote_ident(schema),
+            self.quote_ident(table),
+            self.quote_ident(name)
+        )
+    }
+
     // ── Introspection ─────────────────────────────────────────────────────────
     //
     // These queries feed `db::introspect`, which lets the migration executor skip steps whose
@@ -240,6 +273,14 @@ pub trait Dialect: Send + Sync + 'static {
              WHERE constraint_schema = '{}'",
             escape_literal(schema)
         ))
+    }
+
+    /// One row per table-level unique constraint in `schema`:
+    /// `(table_name, constraint_name, columns)`, `columns` comma-separated. Primary keys are
+    /// excluded. `None` when the dialect cannot report them. Lets the migration executor find a
+    /// unique constraint by its columns, whatever name the database gave it.
+    fn introspect_unique_constraints_sql(&self, _schema: &str) -> Option<String> {
+        None
     }
 
     /// Views (plain or materialized) that read any of `tables`, given as `(schema, table)` pairs,

@@ -39,6 +39,9 @@ pub struct DbSnapshot {
     indexes: HashSet<String>,
     /// `schema\u{1}table\u{1}constraint`, lowercased.
     constraints: HashSet<String>,
+    /// `schema\u{1}table` → unique constraints as (name, columns in key order). Names keep
+    /// their case, since they are fed back into DROP statements.
+    uniques: HashMap<String, Vec<(String, Vec<String>)>>,
     /// Whether at least one introspection query succeeded. When `false`, absence of an object in
     /// this snapshot proves nothing and callers must not skip steps on that basis.
     pub introspected: bool,
@@ -46,6 +49,17 @@ pub struct DbSnapshot {
     pub indexes_known: bool,
     /// Whether constraint names were readable for this dialect.
     pub constraints_known: bool,
+    /// Whether unique constraints (with their columns) were readable for this dialect.
+    pub uniques_known: bool,
+}
+
+/// Column list as an order-insensitive, case-insensitive set key: `UNIQUE (a, b)` and
+/// `UNIQUE (b, a)` enforce the same rule.
+pub fn unique_column_key(columns: &[String]) -> Vec<String> {
+    let mut key: Vec<String> = columns.iter().map(|c| c.to_lowercase()).collect();
+    key.sort();
+    key.dedup();
+    key
 }
 
 fn table_key(schema: &str, table: &str) -> String {
@@ -84,7 +98,39 @@ impl DbSnapshot {
         ))
     }
 
+    /// Names of the unique constraints on `table` covering exactly `columns` (in any order).
+    pub fn unique_constraints_on(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: &[String],
+    ) -> Vec<&str> {
+        let want = unique_column_key(columns);
+        self.uniques
+            .get(&table_key(schema, table))
+            .map(|list| {
+                list.iter()
+                    .filter(|(_, cols)| unique_column_key(cols) == want)
+                    .map(|(name, _)| name.as_str())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     // ── Mutators — keep the snapshot in step with DDL as it is executed ───────
+
+    pub fn add_unique(&mut self, schema: &str, table: &str, name: &str, columns: &[String]) {
+        let list = self.uniques.entry(table_key(schema, table)).or_default();
+        if !list.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            list.push((name.to_string(), columns.to_vec()));
+        }
+    }
+
+    pub fn remove_unique(&mut self, schema: &str, table: &str, name: &str) {
+        if let Some(list) = self.uniques.get_mut(&table_key(schema, table)) {
+            list.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        }
+    }
 
     pub fn add_column(&mut self, schema: &str, table: &str, column: &str, facts: ColumnFacts) {
         self.columns
@@ -170,6 +216,7 @@ pub async fn introspect(pool: &Pool, dialect: &dyn Dialect, schemas: &[String]) 
     let mut snap = DbSnapshot {
         indexes_known: true,
         constraints_known: true,
+        uniques_known: true,
         ..Default::default()
     };
 
@@ -237,6 +284,29 @@ pub async fn introspect(pool: &Pool, dialect: &dyn Dialect, schemas: &[String]) 
             },
             None => snap.constraints_known = false,
         }
+
+        match dialect.introspect_unique_constraints_sql(schema) {
+            Some(sql) => match sqlx::query(&sql).fetch_all(pool).await {
+                Ok(rows) => {
+                    for row in rows {
+                        let (Ok(table), Ok(name), Ok(cols)) = (
+                            row.try_get::<String, _>(0),
+                            row.try_get::<String, _>(1),
+                            row.try_get::<String, _>(2),
+                        ) else {
+                            continue;
+                        };
+                        let cols: Vec<String> = cols.split(',').map(str::to_string).collect();
+                        snap.add_unique(schema, &table, &name, &cols);
+                    }
+                }
+                Err(e) => {
+                    snap.uniques_known = false;
+                    tracing::warn!(schema = %schema, error = %e, "unique constraint introspection failed");
+                }
+            },
+            None => snap.uniques_known = false,
+        }
     }
 
     snap
@@ -277,6 +347,29 @@ mod tests {
         snap.rename_column("app", "orders", "note", "remark");
         assert!(!snap.has_column("app", "orders", "note"));
         assert!(snap.has_column("app", "orders", "remark"));
+    }
+
+    #[test]
+    fn unique_constraints_match_by_column_set() {
+        let mut snap = DbSnapshot::default();
+        let cols = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        snap.add_unique("app", "items", "items_list_id_key", &cols(&["list_id"]));
+        snap.add_unique("app", "items", "items_a_b_key", &cols(&["a", "b"]));
+        assert_eq!(
+            snap.unique_constraints_on("APP", "Items", &cols(&["LIST_ID"])),
+            vec!["items_list_id_key"]
+        );
+        assert_eq!(
+            snap.unique_constraints_on("app", "items", &cols(&["b", "a"])),
+            vec!["items_a_b_key"]
+        );
+        assert!(snap
+            .unique_constraints_on("app", "items", &cols(&["a"]))
+            .is_empty());
+        snap.remove_unique("app", "items", "ITEMS_LIST_ID_KEY");
+        assert!(snap
+            .unique_constraints_on("app", "items", &cols(&["list_id"]))
+            .is_empty());
     }
 
     #[test]

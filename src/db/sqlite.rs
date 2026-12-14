@@ -246,6 +246,51 @@ impl Dialect for SqliteDialect {
         Some("SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL".to_string())
     }
 
+    fn add_unique_constraint_sql(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+        columns: &[String],
+    ) -> String {
+        // SQLite cannot ALTER TABLE … ADD CONSTRAINT; a unique index enforces the same rule.
+        format!(
+            "CREATE UNIQUE INDEX IF NOT EXISTS {}.{} ON {} ({})",
+            self.quote_ident(schema),
+            self.quote_ident(name),
+            self.quote_ident(table),
+            columns
+                .iter()
+                .map(|c| self.quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    fn drop_unique_constraint_sql(&self, schema: &str, _table: &str, name: &str) -> String {
+        // Works for constraints the SDK added as unique indexes. One declared inline in
+        // CREATE TABLE (`sqlite_autoindex_*`) cannot be dropped without rebuilding the table,
+        // so that statement fails and the best-effort step becomes a warning.
+        format!(
+            "DROP INDEX IF EXISTS {}.{}",
+            self.quote_ident(schema),
+            self.quote_ident(name)
+        )
+    }
+
+    fn introspect_unique_constraints_sql(&self, _schema: &str) -> Option<String> {
+        // origin 'u' = UNIQUE in CREATE TABLE, 'c' = CREATE UNIQUE INDEX; 'pk' is excluded.
+        Some(
+            "SELECT m.name, il.name, group_concat(ii.name, ',') \
+             FROM sqlite_master m \
+             JOIN pragma_index_list(m.name) il \
+             JOIN pragma_index_info(il.name) ii \
+             WHERE m.type = 'table' AND il.\"unique\" = 1 AND il.origin IN ('u', 'c') \
+             GROUP BY m.name, il.name"
+                .to_string(),
+        )
+    }
+
     fn introspect_constraints_sql(&self, _schema: &str) -> Option<String> {
         // SQLite does not expose constraint names in a queryable catalog.
         None

@@ -260,6 +260,30 @@ impl Dialect for MySqlDialect {
         ))
     }
 
+    fn drop_unique_constraint_sql(&self, schema: &str, table: &str, name: &str) -> String {
+        // A MySQL unique constraint is a unique index; DROP INDEX works on every 8.x release
+        // (DROP CONSTRAINT needs 8.0.19+). No IF EXISTS: a missing one fails the best-effort step.
+        format!(
+            "ALTER TABLE {}.{} DROP INDEX {}",
+            self.quote_ident(schema),
+            self.quote_ident(table),
+            self.quote_ident(name)
+        )
+    }
+
+    fn introspect_unique_constraints_sql(&self, schema: &str) -> Option<String> {
+        // MySQL reports unique indexes as UNIQUE constraints too, so this also lists indexes
+        // declared in `indexes` config; the planner guards against dropping those.
+        Some(format!(
+            "SELECT TABLE_NAME, INDEX_NAME, \
+                    GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ',') \
+             FROM information_schema.STATISTICS \
+             WHERE TABLE_SCHEMA = '{}' AND NON_UNIQUE = 0 AND INDEX_NAME <> 'PRIMARY' \
+             GROUP BY TABLE_NAME, INDEX_NAME",
+            escape_literal(schema)
+        ))
+    }
+
     fn create_view_sql(&self, qualified: &str, body: &str) -> String {
         format!(
             "CREATE OR REPLACE SQL SECURITY INVOKER VIEW {} AS {}",

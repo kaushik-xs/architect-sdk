@@ -372,9 +372,8 @@ pub async fn apply_migrations(
         let pk_def = format!("PRIMARY KEY ({})", pk_cols.join(", "));
         col_defs.push(pk_def);
 
-        for u in &t.unique {
-            let cols: Vec<String> = u.iter().map(|s| quote(s)).collect();
-            col_defs.push(format!("UNIQUE ({})", cols.join(", ")));
+        for u in t.unique.iter().filter(|u| !u.is_empty()) {
+            col_defs.push(inline_unique_clause(&t.name, u));
         }
         for ch in &t.check {
             col_defs.push(format!(
@@ -401,6 +400,7 @@ pub async fn apply_migrations(
                 &add_columns,
             )
             .await;
+            add_missing_unique_constraints(pool, &pre_snapshot, dialect, schema_raw, t).await;
         }
 
         if cols.iter().any(|c| c.id_format.is_some()) {
@@ -1105,6 +1105,7 @@ fn view_plan_steps(
                 table: None,
                 object: v.view.name.clone(),
                 from_object: None,
+                columns: Vec::new(),
                 object_type: object_type.into(),
                 description: format!(
                     "{} {} of view \"{}\".\"{}\"",
@@ -1514,6 +1515,10 @@ pub enum MigrationOperation {
     DropIndex,
     AddForeignKey,
     DropForeignKey,
+    /// Add a table-level `UNIQUE (…)` constraint (`TableConfig.unique`) to an existing table.
+    AddUniqueConstraint,
+    /// Drop a table-level unique constraint that was removed from `TableConfig.unique`.
+    DropUniqueConstraint,
     CreateView,
     DropView,
 }
@@ -1576,7 +1581,13 @@ pub struct MigrationStep {
     /// still deserialize.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_object: Option<String>,
-    /// "column" | "table" | "index" | "foreign_key" | "enum" | "enum_value" | "schema"
+    /// Columns of a table-level unique constraint (`AddUniqueConstraint` /
+    /// `DropUniqueConstraint`). Empty for every other operation. A dropped constraint is located
+    /// in the database by these columns, since constraints created before the SDK named them
+    /// carry a dialect-chosen name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
+    /// "column" | "table" | "index" | "foreign_key" | "unique" | "enum" | "enum_value" | "schema"
     pub object_type: String,
     pub description: String,
     /// The SQL to execute. None for WarnOnly steps. A `Destructive` step carries its DDL here but
@@ -1706,6 +1717,7 @@ fn generated_change_steps(
             object: new_col.name.clone(),
             object_type: "column".into(),
             from_object: None,
+            columns: Vec::new(),
             description,
             ddl,
             safety,
@@ -1897,6 +1909,7 @@ fn recreate_enum_steps(
         object: format!("{}:{}", new_enum.name, removed.join(",")),
         object_type: "enum".into(),
         from_object: None,
+        columns: Vec::new(),
         description: format!(
             "Rebuild enum \"{}\".\"{}\" to remove value(s): {}",
             schema,
@@ -1924,6 +1937,7 @@ fn recreate_enum_steps(
         object: new_enum.name.clone(),
         object_type: "enum".into(),
         from_object: None,
+        columns: Vec::new(),
         description: format!(
             "Rename enum \"{}\".\"{}\" to \"{}\" before rebuild",
             schema, new_enum.name, tmp_name
@@ -1947,6 +1961,7 @@ fn recreate_enum_steps(
         object: new_enum.name.clone(),
         object_type: "enum".into(),
         from_object: None,
+        columns: Vec::new(),
         description: format!(
             "Recreate enum \"{}\".\"{}\" with {} value(s)",
             schema,
@@ -1978,6 +1993,7 @@ fn recreate_enum_steps(
                 object: dep.column.clone(),
                 object_type: "column".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!(
                     "Drop default on {}.{} before enum recast",
                     dep.table, dep.column
@@ -2008,6 +2024,7 @@ fn recreate_enum_steps(
             object: dep.column.clone(),
             object_type: "column".into(),
             from_object: None,
+            columns: Vec::new(),
             description: format!(
                 "Recast {}.{} onto rebuilt enum \"{}\"",
                 dep.table, dep.column, new_enum.name
@@ -2033,6 +2050,7 @@ fn recreate_enum_steps(
                 object: dep.column.clone(),
                 object_type: "column".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!(
                     "Restore default on {}.{} after enum recast",
                     dep.table, dep.column
@@ -2057,6 +2075,7 @@ fn recreate_enum_steps(
         object: tmp_name.clone(),
         object_type: "enum".into(),
         from_object: None,
+        columns: Vec::new(),
         description: format!("Drop superseded enum \"{}\".\"{}\"", schema, tmp_name),
         ddl: Some(format!(
             "DROP TYPE IF EXISTS {}.{}",
@@ -2139,6 +2158,7 @@ pub fn compute_migration_plan(
                     object: s.name.clone(),
                     object_type: "schema".into(),
                     from_object: None,
+                    columns: Vec::new(),
                     description: format!("Create schema \"{}\"", s.name),
                     ddl: Some(format!("CREATE SCHEMA IF NOT EXISTS {}", quote(&s.name))),
                     safety: MigrationSafety::Safe,
@@ -2180,6 +2200,7 @@ pub fn compute_migration_plan(
                         object: format!("{}:{}", new_enum.name, val),
                         object_type: "enum_value".into(),
                         from_object: None,
+                        columns: Vec::new(),
                         description: format!(
                             "Add value '{}' to enum \"{}\".\"{}\"",
                             val, schema, new_enum.name
@@ -2222,6 +2243,7 @@ pub fn compute_migration_plan(
                 object: new_enum.name.clone(),
                 object_type: "enum".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!("Create enum type \"{}\".\"{}\"", schema, new_enum.name),
                 ddl: Some(format!("CREATE TYPE {}.{} AS ENUM ({})", quote(&schema), quote(&new_enum.name), values.join(", "))),
                 safety: MigrationSafety::BestEffort,
@@ -2242,6 +2264,7 @@ pub fn compute_migration_plan(
                 object: old_enum.name.clone(),
                 object_type: "enum".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!("Enum \"{}\".\"{}\" removed from config", schema, old_enum.name),
                 ddl: None,
                 safety: MigrationSafety::WarnOnly,
@@ -2307,11 +2330,8 @@ pub fn compute_migration_plan(
             PrimaryKeyConfig::Composite(v) => v.iter().map(|s| quote(s)).collect(),
         };
         col_defs.push(format!("PRIMARY KEY ({})", pk_cols.join(", ")));
-        for u in &new_table.unique {
-            col_defs.push(format!(
-                "UNIQUE ({})",
-                u.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", ")
-            ));
+        for u in new_table.unique.iter().filter(|u| !u.is_empty()) {
+            col_defs.push(inline_unique_clause(&new_table.name, u));
         }
         for ch in &new_table.check {
             col_defs.push(format!(
@@ -2329,6 +2349,7 @@ pub fn compute_migration_plan(
             object: new_table.name.clone(),
             object_type: "table".into(),
             from_object: None,
+            columns: Vec::new(),
             description: format!("Create table \"{}\".\"{}\"", schema, new_table.name),
             ddl: Some(format!(
                 "CREATE TABLE IF NOT EXISTS {} (\n  {}\n)",
@@ -2356,6 +2377,7 @@ pub fn compute_migration_plan(
                 object: format!("{}_audit", new_table.name),
                 object_type: "table".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!(
                     "Create audit table \"{}\".\"{}_audit\"",
                     schema, new_table.name
@@ -2398,6 +2420,7 @@ pub fn compute_migration_plan(
                 object: format!("{}_history", new_table.name),
                 object_type: "table".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!(
                     "Create history table \"{}\".\"{}_history\" (versioning)",
                     schema, new_table.name
@@ -2415,6 +2438,7 @@ pub fn compute_migration_plan(
                 object: format!("{}_history_{}_idx", new_table.name, pk_col),
                 object_type: "index".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!(
                     "Create index on history table \"{}\".\"{}\" ({pk_col}, _version DESC)",
                     schema, new_table.name
@@ -2458,6 +2482,7 @@ pub fn compute_migration_plan(
                     object: format!("{}_audit", new_table.name),
                     object_type: "table".into(),
                     from_object: None,
+                    columns: Vec::new(),
                     description: format!(
                         "Enable audit log: create \"{}\".\"{}_audit\"",
                         schema, new_table.name
@@ -2491,6 +2516,7 @@ pub fn compute_migration_plan(
                     object: format!("{}_history", new_table.name),
                     object_type: "table".into(),
                     from_object: None,
+                    columns: Vec::new(),
                     description: format!(
                         "Enable versioning: create \"{}\".\"{}_history\"",
                         schema, new_table.name
@@ -2508,6 +2534,7 @@ pub fn compute_migration_plan(
                     object: format!("{}_history_{}_idx", new_table.name, pk_col),
                     object_type: "index".into(),
                     from_object: None,
+                    columns: Vec::new(),
                     description: format!(
                         "Create history index on \"{}\".\"{}\"",
                         schema, new_table.name
@@ -2533,6 +2560,7 @@ pub fn compute_migration_plan(
                 object: old_table.name.clone(),
                 object_type: "table".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!("Table \"{}\".\"{}\" removed from config", schema, old_table.name),
                 ddl: None,
                 safety: MigrationSafety::WarnOnly,
@@ -2541,6 +2569,19 @@ pub fn compute_migration_plan(
             });
         }
     }
+
+    // ── 3b. Table-level unique constraints ───────────────────────────────────
+    // Drops go here, before any column is renamed or dropped; adds wait until after the column
+    // steps, since they may cover columns this plan adds.
+    let schema_for_table = |t: &TableConfig| {
+        schema_name_for(
+            t.schema_id.as_deref().unwrap_or(default_new_sid),
+            &new_schemas,
+        )
+    };
+    let (unique_drops, unique_adds) =
+        unique_constraint_steps(old, new, &added_table_ids, &schema_for_table, dialect);
+    steps.extend(unique_drops);
 
     // ── 4. Column changes for existing tables ────────────────────────────────
     for new_col in &new.columns {
@@ -2565,6 +2606,7 @@ pub fn compute_migration_plan(
                     object: new_col.name.clone(),
                     object_type: "column".into(),
                     from_object: None,
+                    columns: Vec::new(),
                     description: format!("Column \"{}\" (id: {}) appears to have moved tables — manual migration required", new_col.name, new_col.id),
                     ddl: None,
                     safety: MigrationSafety::WarnOnly,
@@ -2584,6 +2626,7 @@ pub fn compute_migration_plan(
                     object: new_col.name.clone(),
                     object_type: "column".into(),
                     from_object: Some(old_col.name.clone()),
+                    columns: Vec::new(),
                     description: format!(
                         "Rename column \"{}\" → \"{}\" on \"{}\".\"{}\"",
                         old_col.name, new_col.name, schema, table.name
@@ -2631,6 +2674,7 @@ pub fn compute_migration_plan(
                     object: col_name.clone(),
                     object_type: "column".into(),
                     from_object: None,
+                    columns: Vec::new(),
                     description: format!("Change type of \"{}\".\"{}\".\"{}\": {} → {}", schema, table.name, col_name, old_type, new_type),
                     ddl: Some(format!("ALTER TABLE {} ALTER COLUMN {} TYPE {} USING {}::{}", full, quote(col_name), new_type, quote(col_name), new_type)),
                     safety: MigrationSafety::BestEffort,
@@ -2661,6 +2705,7 @@ pub fn compute_migration_plan(
                         object: new_col.name.clone(),
                         object_type: "column".into(),
                         from_object: None,
+                        columns: Vec::new(),
                         description: format!("Backfill NULLs in \"{}\".\"{}\".\"{}\": SET {} = {} WHERE {} IS NULL", schema, table.name, new_col.name, new_col.name, default_val, new_col.name),
                         ddl: Some(format!("UPDATE {} SET {} = {} WHERE {} IS NULL", full, quote(&new_col.name), default_val, quote(&new_col.name))),
                         safety: MigrationSafety::Safe,
@@ -2676,6 +2721,7 @@ pub fn compute_migration_plan(
                         object: new_col.name.clone(),
                         object_type: "column".into(),
                         from_object: None,
+                        columns: Vec::new(),
                         description: format!("Set NOT NULL on \"{}\".\"{}\".\"{}\": NULLs pre-filled with default ({})", schema, table.name, new_col.name, default_val),
                         ddl: Some(format!("ALTER TABLE {} ALTER COLUMN {} SET NOT NULL", full, quote(&new_col.name))),
                         safety: MigrationSafety::Safe,
@@ -2692,6 +2738,7 @@ pub fn compute_migration_plan(
                         object: new_col.name.clone(),
                         object_type: "column".into(),
                         from_object: None,
+                        columns: Vec::new(),
                         description: format!("Set NOT NULL on \"{}\".\"{}\".\"{}\": no default configured — will fail if NULLs exist", schema, table.name, new_col.name),
                         ddl: Some(format!("ALTER TABLE {} ALTER COLUMN {} SET NOT NULL", full, quote(&new_col.name))),
                         safety: MigrationSafety::BestEffort,
@@ -2714,6 +2761,7 @@ pub fn compute_migration_plan(
                     object: new_col.name.clone(),
                     object_type: "column".into(),
                     from_object: None,
+                    columns: Vec::new(),
                     description: format!(
                         "Drop NOT NULL on \"{}\".\"{}\".\"{}\": column becomes nullable",
                         schema, table.name, new_col.name
@@ -2744,6 +2792,7 @@ pub fn compute_migration_plan(
                             object: new_col.name.clone(),
                             object_type: "column".into(),
                             from_object: None,
+                            columns: Vec::new(),
                             description: format!(
                                 "Set DEFAULT {} on \"{}\".\"{}\".\"{}\": was {}",
                                 val,
@@ -2772,6 +2821,7 @@ pub fn compute_migration_plan(
                             object: new_col.name.clone(),
                             object_type: "column".into(),
                             from_object: None,
+                            columns: Vec::new(),
                             description: format!(
                                 "Drop DEFAULT on \"{}\".\"{}\".\"{}\": was {}",
                                 schema,
@@ -2807,6 +2857,7 @@ pub fn compute_migration_plan(
                 object: new_col.name.clone(),
                 object_type: "column".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!(
                     "Add column \"{}\" {} to \"{}\".\"{}\"",
                     new_col.name, new_type, schema, table.name
@@ -2854,6 +2905,7 @@ pub fn compute_migration_plan(
             object: old_col.name.clone(),
             object_type: "column".into(),
             from_object: None,
+            columns: Vec::new(),
             description: format!("Column \"{}\" removed from config on \"{}\".\"{}\"", old_col.name, schema, table_name),
             // DDL is generated but only runs when the apply request sets `confirm_destructive`.
             // Without confirmation this step warns and the column (and its data) is retained.
@@ -2872,6 +2924,8 @@ pub fn compute_migration_plan(
         });
     }
 
+    steps.extend(unique_adds);
+
     // ── 5. Indexes ───────────────────────────────────────────────────────────
     for old_idx in &old.indexes {
         if !new_indexes.contains_key(old_idx.id.as_str()) {
@@ -2887,6 +2941,7 @@ pub fn compute_migration_plan(
                 object: old_idx.name.clone(),
                 object_type: "index".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!("Drop index \"{}\" in schema \"{}\"", old_idx.name, schema),
                 ddl: Some(format!(
                     "DROP INDEX IF EXISTS {}.{}",
@@ -2959,6 +3014,7 @@ pub fn compute_migration_plan(
             object: new_idx.name.clone(),
             object_type: "index".into(),
             from_object: None,
+            columns: Vec::new(),
             description: format!(
                 "Create {}index \"{}\" on \"{}\".\"{}\"",
                 if new_idx.unique { "unique " } else { "" },
@@ -3004,6 +3060,7 @@ pub fn compute_migration_plan(
                 object: constraint.to_string(),
                 object_type: "foreign_key".into(),
                 from_object: None,
+                columns: Vec::new(),
                 description: format!(
                     "Drop FK \"{}\" from \"{}\".\"{}\"",
                     constraint,
@@ -3115,6 +3172,7 @@ pub fn compute_migration_plan(
             object: constraint.to_string(),
             object_type: "foreign_key".into(),
             from_object: None,
+            columns: Vec::new(),
             description: format!(
                 "Add FK \"{}\" on \"{}\".\"{}\" → \"{}\".\"{}\"",
                 constraint, from_schema_str, from_table.name, to_schema_name, to_table_name
@@ -3240,6 +3298,34 @@ pub fn reconcile_step(step: &MigrationStep, snap: &DbSnapshot) -> StepDecision {
             ))
         }
 
+        Op::AddUniqueConstraint
+            if snap.uniques_known
+                && !snap
+                    .unique_constraints_on(schema, table, &step.columns)
+                    .is_empty() =>
+        {
+            Some(format!(
+                "a unique constraint on ({}) already exists on \"{}\".\"{}\"",
+                step.columns.join(", "),
+                schema,
+                table
+            ))
+        }
+        Op::DropUniqueConstraint
+            if snap.uniques_known
+                && table_known
+                && snap
+                    .unique_constraints_on(schema, table, &step.columns)
+                    .is_empty() =>
+        {
+            Some(format!(
+                "no unique constraint on ({}) exists on \"{}\".\"{}\"",
+                step.columns.join(", "),
+                schema,
+                table
+            ))
+        }
+
         // Drops already carry IF EXISTS, and enum steps are either IF NOT EXISTS or part of a
         // rename/recreate sequence whose intermediate state a pre-flight snapshot cannot describe.
         _ => None,
@@ -3324,6 +3410,21 @@ fn apply_step_to_snapshot(step: &MigrationStep, snap: &mut DbSnapshot) {
         (MigrationOperation::DropForeignKey, Some(t), _) => {
             snap.remove_constraint(schema, t, object)
         }
+        (MigrationOperation::AddUniqueConstraint, Some(t), _) => {
+            snap.add_unique(schema, t, object, &step.columns);
+            snap.add_constraint(schema, t, object);
+        }
+        (MigrationOperation::DropUniqueConstraint, Some(t), _) => {
+            let names: Vec<String> = snap
+                .unique_constraints_on(schema, t, &step.columns)
+                .into_iter()
+                .map(String::from)
+                .collect();
+            for name in names.iter().map(String::as_str).chain([object]) {
+                snap.remove_unique(schema, t, name);
+                snap.remove_constraint(schema, t, name);
+            }
+        }
         _ => {}
     }
 }
@@ -3353,6 +3454,32 @@ fn duplicate_object_reason(dialect: &dyn Dialect, e: &sqlx::Error) -> Option<Str
         return Some(format!("object already exists: {}", dbe.message()));
     }
     None
+}
+
+/// The statements that carry out `step` against the database described by `snap`.
+///
+/// Normally just the step's own DDL. A `DropUniqueConstraint` names the constraint the SDK
+/// would have created, but one created before the SDK named them carries whatever name the
+/// database chose (and a long Postgres default is truncated), so it is located by its columns
+/// instead and every match is dropped.
+fn step_statements(
+    step: &MigrationStep,
+    planned_sql: &str,
+    snap: &DbSnapshot,
+    dialect: &dyn Dialect,
+) -> Vec<String> {
+    if let (MigrationOperation::DropUniqueConstraint, Some(table), true) =
+        (&step.operation, step.table.as_deref(), snap.uniques_known)
+    {
+        let found = snap.unique_constraints_on(&step.schema, table, &step.columns);
+        if !found.is_empty() {
+            return found
+                .into_iter()
+                .map(|name| dialect.drop_unique_constraint_sql(&step.schema, table, name))
+                .collect();
+        }
+    }
+    vec![planned_sql.to_string()]
 }
 
 // ─── execute_migration_plan ──────────────────────────────────────────────────
@@ -3482,9 +3609,17 @@ pub async fn execute_migration_plan(
                     continue;
                 }
 
-                tracing::info!(step = step.step, %op, %sql, "executing migration step");
-                match sqlx::query(sql).execute(migration_pool).await {
-                    Ok(_) => {
+                let statements = step_statements(step, sql, &snapshot, dialect);
+                let mut outcome: Result<(), sqlx::Error> = Ok(());
+                for stmt in &statements {
+                    tracing::info!(step = step.step, %op, sql = %stmt, "executing migration step");
+                    if let Err(e) = sqlx::query(stmt).execute(migration_pool).await {
+                        outcome = Err(e);
+                        break;
+                    }
+                }
+                match outcome {
+                    Ok(()) => {
                         apply_step_to_snapshot(step, &mut snapshot);
                         audit_step(config_pool, &ctx, step, "applied", None).await;
                         applied += 1;
@@ -3725,6 +3860,7 @@ fn companion_column_steps(
             object,
             object_type: "column".into(),
             from_object,
+            columns: Vec::new(),
             description,
             ddl: Some(ddl),
             safety,
@@ -3778,11 +3914,264 @@ fn id_counter_table_step(schema: &str, table_name: &str, what: &str) -> Migratio
         object: counters.clone(),
         object_type: "table".into(),
         from_object: None,
+        columns: Vec::new(),
         description: format!("{}: \"{}\".\"{}\"", what, schema, counters),
         ddl: Some(id_counter_table_ddl(schema, table_name)),
         safety: MigrationSafety::Safe,
         risk: MigrationRisk::None,
         risk_detail: None,
+    }
+}
+
+/// Name the SDK gives a table-level unique constraint: Postgres's own default
+/// (`{table}_{col}_{col}_key`), so constraints created before the SDK named them line up. Past
+/// 63 bytes (the Postgres identifier limit) it is cut and given a hash suffix, so the database
+/// never truncates it silently and two long names cannot collide.
+pub fn unique_constraint_name(table: &str, columns: &[String]) -> String {
+    let name = format!("{}_{}_key", table, columns.join("_"));
+    if name.len() <= 63 {
+        return name;
+    }
+    // FNV-1a: stable across Rust releases, unlike `DefaultHasher`.
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in name.bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let mut cut = 54;
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}_{:08x}", &name[..cut], hash)
+}
+
+/// `CONSTRAINT "name" UNIQUE ("a", "b")` clause for CREATE TABLE.
+fn inline_unique_clause(table: &str, columns: &[String]) -> String {
+    format!(
+        "CONSTRAINT {} UNIQUE ({})",
+        quote(&unique_constraint_name(table, columns)),
+        columns
+            .iter()
+            .map(|c| quote(c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Plan steps that bring the table-level `unique` constraints of tables present in both
+/// versions in line with `new`. Unique sets are compared as column sets, after mapping old
+/// column names through renames in this plan (the database renames a constraint's columns
+/// along with the column).
+///
+/// Returns `(drops, adds)`: drops name columns as they are before any rename and run before the
+/// column steps; adds may use columns this plan creates and run after them.
+fn unique_constraint_steps(
+    old: &FullConfig,
+    new: &FullConfig,
+    added_table_ids: &HashSet<&str>,
+    schema_for: &dyn Fn(&TableConfig) -> String,
+    dialect: &dyn Dialect,
+) -> (Vec<MigrationStep>, Vec<MigrationStep>) {
+    use crate::db::introspect::unique_column_key;
+
+    let old_tables: HashMap<&str, &TableConfig> =
+        old.tables.iter().map(|t| (t.id.as_str(), t)).collect();
+    let old_columns: HashMap<&str, &ColumnConfig> =
+        old.columns.iter().map(|c| (c.id.as_str(), c)).collect();
+    let (mut drops, mut adds) = (Vec::new(), Vec::new());
+
+    for new_table in &new.tables {
+        if added_table_ids.contains(new_table.id.as_str()) {
+            continue;
+        }
+        let Some(old_table) = old_tables.get(new_table.id.as_str()) else {
+            continue;
+        };
+        if old_table.unique.is_empty() && new_table.unique.is_empty() {
+            continue;
+        }
+        let schema = schema_for(new_table);
+        let table = new_table.name.as_str();
+
+        let renames: HashMap<&str, &str> = new
+            .columns
+            .iter()
+            .filter(|c| c.table_id == new_table.id)
+            .filter_map(|c| {
+                old_columns
+                    .get(c.id.as_str())
+                    .filter(|o| o.table_id == c.table_id && o.name != c.name)
+                    .map(|o| (o.name.as_str(), c.name.as_str()))
+            })
+            .collect();
+        let old_keys: Vec<Vec<String>> = old_table
+            .unique
+            .iter()
+            .map(|u| {
+                let renamed: Vec<String> = u
+                    .iter()
+                    .map(|c| {
+                        renames
+                            .get(c.as_str())
+                            .map_or_else(|| c.clone(), |n| n.to_string())
+                    })
+                    .collect();
+                unique_column_key(&renamed)
+            })
+            .collect();
+        let new_keys: Vec<Vec<String>> = new_table
+            .unique
+            .iter()
+            .map(|u| unique_column_key(u))
+            .collect();
+        let col_list = |u: &[String]| {
+            u.iter()
+                .map(|c| format!("\"{}\"", c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        // Unique indexes declared in `indexes` config on this table, as column sets. Outside
+        // Postgres they are indistinguishable from unique constraints in the catalog, so a drop
+        // located by columns could remove the index instead.
+        let unique_index_keys: Vec<Vec<String>> = new
+            .indexes
+            .iter()
+            .filter(|i| i.unique && i.table_id == new_table.id)
+            .filter_map(|i| {
+                i.columns
+                    .iter()
+                    .map(|c| match c {
+                        IndexColumnEntry::Name(n) | IndexColumnEntry::Spec { name: n, .. } => {
+                            Some(n.clone())
+                        }
+                        IndexColumnEntry::Expression { .. } => None,
+                    })
+                    .collect::<Option<Vec<String>>>()
+            })
+            .map(|cols| unique_column_key(&cols))
+            .collect();
+
+        let mut dropped: HashSet<&Vec<String>> = HashSet::new();
+        for (u, key) in old_table.unique.iter().zip(&old_keys) {
+            if u.is_empty() || new_keys.contains(key) || !dropped.insert(key) {
+                continue;
+            }
+            let name = unique_constraint_name(table, u);
+            let ambiguous = dialect.name() != "postgres" && unique_index_keys.contains(key);
+            let (ddl, safety, risk, risk_detail) = if ambiguous {
+                (
+                    None,
+                    MigrationSafety::WarnOnly,
+                    MigrationRisk::ManualActionRequired,
+                    format!(
+                        "A unique index in `indexes` covers the same columns ({}), and on {} the two \
+                         cannot be told apart. Drop the table-level unique constraint manually.",
+                        col_list(u),
+                        dialect.name()
+                    ),
+                )
+            } else {
+                (
+                    Some(dialect.drop_unique_constraint_sql(&schema, table, &name)),
+                    MigrationSafety::BestEffort,
+                    MigrationRisk::None,
+                    "Located in the database by its columns, whatever its name. Fails, and is \
+                     reported as a warning, if a foreign key references these columns."
+                        .to_string(),
+                )
+            };
+            drops.push(MigrationStep {
+                step: 0,
+                operation: MigrationOperation::DropUniqueConstraint,
+                schema: schema.clone(),
+                table: Some(table.to_string()),
+                object: name,
+                object_type: "unique".into(),
+                from_object: None,
+                columns: u.clone(),
+                description: format!(
+                    "Drop unique constraint on ({}) from \"{}\".\"{}\"",
+                    col_list(u),
+                    schema,
+                    table
+                ),
+                ddl,
+                safety,
+                risk,
+                risk_detail: Some(risk_detail),
+            });
+        }
+
+        let mut added: HashSet<&Vec<String>> = HashSet::new();
+        for (u, key) in new_table.unique.iter().zip(&new_keys) {
+            if u.is_empty() || old_keys.contains(key) || !added.insert(key) {
+                continue;
+            }
+            let name = unique_constraint_name(table, u);
+            adds.push(MigrationStep {
+                step: 0,
+                operation: MigrationOperation::AddUniqueConstraint,
+                schema: schema.clone(),
+                table: Some(table.to_string()),
+                object: name.clone(),
+                object_type: "unique".into(),
+                from_object: None,
+                columns: u.clone(),
+                description: format!(
+                    "Add unique constraint \"{}\" on ({}) to \"{}\".\"{}\"",
+                    name,
+                    col_list(u),
+                    schema,
+                    table
+                ),
+                ddl: Some(dialect.add_unique_constraint_sql(&schema, table, &name, u)),
+                safety: MigrationSafety::BestEffort,
+                risk: MigrationRisk::MayFail,
+                risk_detail: Some(format!(
+                    "Fails if existing rows already repeat a value of ({}); the constraint is then \
+                     not added and the failure is reported as a warning.",
+                    col_list(u)
+                )),
+            });
+        }
+    }
+    (drops, adds)
+}
+
+/// Install path: add the table-level unique constraints a pre-existing table lacks.
+/// `CREATE TABLE IF NOT EXISTS` leaves such a table untouched, so without this a `unique`
+/// entry added since it was created would never reach it. Best-effort: duplicate rows make the
+/// statement fail, which is logged. Constraints the config no longer lists are left alone here;
+/// removing them is the upgrade plan's job.
+async fn add_missing_unique_constraints(
+    pool: &Pool,
+    snapshot: &DbSnapshot,
+    dialect: &dyn Dialect,
+    schema: &str,
+    table: &TableConfig,
+) {
+    if !snapshot.uniques_known || !snapshot.has_table(schema, &table.name) {
+        return;
+    }
+    for u in &table.unique {
+        if u.is_empty()
+            || !snapshot
+                .unique_constraints_on(schema, &table.name, u)
+                .is_empty()
+        {
+            continue;
+        }
+        let name = unique_constraint_name(&table.name, u);
+        let sql = dialect.add_unique_constraint_sql(schema, &table.name, &name, u);
+        match sqlx::query(&sql).execute(pool).await {
+            Ok(_) => {
+                tracing::info!(schema, table = %table.name, constraint = %name, "added missing unique constraint to pre-existing table")
+            }
+            Err(e) => {
+                tracing::warn!(schema, table = %table.name, constraint = %name, error = %e, "could not add unique constraint to pre-existing table")
+            }
+        }
     }
 }
 
@@ -4187,6 +4576,7 @@ mod reconcile_tests {
             object: object.into(),
             object_type: "column".into(),
             from_object: None,
+            columns: Vec::new(),
             description: "test step".into(),
             ddl: Some("SELECT 1".into()),
             safety: MigrationSafety::Safe,
@@ -4676,6 +5066,7 @@ mod view_tests {
             table: Some(table.into()),
             object: "c".into(),
             from_object: None,
+            columns: Vec::new(),
             object_type: "column".into(),
             description: String::new(),
             ddl: Some("ALTER TABLE …".into()),
@@ -4974,6 +5365,7 @@ mod generated_column_tests {
             object: "total".into(),
             object_type: "column".into(),
             from_object: None,
+            columns: Vec::new(),
             description: String::new(),
             ddl: Some("ALTER TABLE …".into()),
             safety: MigrationSafety::BestEffort,
@@ -5210,5 +5602,496 @@ mod materialized_view_tests {
             .filter_map(|s| s.ddl.as_deref())
             .collect::<String>();
         assert!(ddl.contains("o.\"tenant_id\"") && !ddl.contains("{{"));
+    }
+}
+
+#[cfg(test)]
+mod unique_constraint_tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn table(unique: Vec<Vec<String>>) -> TableConfig {
+        TableConfig {
+            id: "t1".into(),
+            schema_id: Some("s1".into()),
+            name: "packing_list_items".into(),
+            comment: None,
+            primary_key: PrimaryKeyConfig::Single("id".into()),
+            unique,
+            check: vec![],
+            audit_log: false,
+            versioning: None,
+            global: false,
+        }
+    }
+
+    fn col(id: &str, name: &str) -> ColumnConfig {
+        ColumnConfig {
+            id: id.into(),
+            table_id: "t1".into(),
+            name: name.into(),
+            type_: ColumnTypeConfig::Simple("uuid".into()),
+            nullable: true,
+            default: None,
+            comment: None,
+            asset: None,
+            extensible: false,
+            generated: None,
+            id_format: None,
+        }
+    }
+
+    fn config(unique: Vec<Vec<String>>) -> FullConfig {
+        FullConfig {
+            schemas: vec![SchemaConfig {
+                id: "s1".into(),
+                name: "app".into(),
+                comment: None,
+            }],
+            tables: vec![table(unique)],
+            columns: vec![
+                col("c0", "id"),
+                col("c1", "packing_list_id"),
+                col("c2", "packing_list_tu_details_id"),
+            ],
+            ..FullConfig::default()
+        }
+    }
+
+    fn plan(old: &FullConfig, new: &FullConfig) -> Vec<MigrationStep> {
+        let dialect = crate::db::active_dialect();
+        compute_migration_plan(old, new, None, None, dialect.as_ref(), &HashMap::new())
+            .unwrap()
+            .steps
+    }
+
+    fn unique_steps(steps: &[MigrationStep]) -> Vec<&MigrationStep> {
+        steps
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.operation,
+                    MigrationOperation::AddUniqueConstraint
+                        | MigrationOperation::DropUniqueConstraint
+                )
+            })
+            .collect()
+    }
+
+    fn snapshot() -> DbSnapshot {
+        let mut snap = DbSnapshot::default();
+        snap.introspected = true;
+        snap.indexes_known = true;
+        snap.constraints_known = true;
+        snap.uniques_known = true;
+        snap.add_column(
+            "app",
+            "packing_list_items",
+            "id",
+            ColumnFacts {
+                data_type: "uuid".into(),
+                nullable: false,
+                has_default: false,
+            },
+        );
+        snap
+    }
+
+    #[test]
+    fn removing_a_unique_set_plans_a_drop() {
+        // The reported case: [[a],[b]] → [[b]] used to produce no step at all.
+        let old = config(vec![
+            s(&["packing_list_id"]),
+            s(&["packing_list_tu_details_id"]),
+        ]);
+        let new = config(vec![s(&["packing_list_tu_details_id"])]);
+        let steps = plan(&old, &new);
+        let uniques = unique_steps(&steps);
+        assert_eq!(uniques.len(), 1, "{:#?}", uniques);
+        let drop = uniques[0];
+        assert!(matches!(
+            drop.operation,
+            MigrationOperation::DropUniqueConstraint
+        ));
+        assert_eq!(drop.columns, s(&["packing_list_id"]));
+        assert_eq!(drop.object, "packing_list_items_packing_list_id_key");
+        assert_eq!(drop.table.as_deref(), Some("packing_list_items"));
+        assert_eq!(drop.schema, "app");
+        assert!(drop.ddl.is_some());
+        assert!(matches!(drop.safety, MigrationSafety::BestEffort));
+    }
+
+    #[test]
+    fn adding_a_unique_set_plans_an_add() {
+        let old = config(vec![]);
+        let new = config(vec![s(&["packing_list_id", "packing_list_tu_details_id"])]);
+        let steps = plan(&old, &new);
+        let uniques = unique_steps(&steps);
+        assert_eq!(uniques.len(), 1);
+        let add = uniques[0];
+        assert!(matches!(
+            add.operation,
+            MigrationOperation::AddUniqueConstraint
+        ));
+        // 65 bytes unshortened, so it carries the hash suffix.
+        assert_eq!(
+            add.object,
+            unique_constraint_name("packing_list_items", &add.columns)
+        );
+        assert!(add.object.len() <= 63);
+        assert!(add.ddl.as_deref().unwrap().contains(&add.object));
+        assert_eq!(
+            add.columns,
+            s(&["packing_list_id", "packing_list_tu_details_id"])
+        );
+        let ddl = add.ddl.as_deref().unwrap();
+        assert!(ddl.contains("UNIQUE"), "{ddl}");
+        assert!(ddl.contains("packing_list_tu_details_id"), "{ddl}");
+        assert!(matches!(add.safety, MigrationSafety::BestEffort));
+        assert!(matches!(add.risk, MigrationRisk::MayFail));
+    }
+
+    #[test]
+    fn changing_a_set_drops_before_column_steps_and_adds_after() {
+        let old = config(vec![s(&["packing_list_id"])]);
+        let mut new = config(vec![s(&["packing_list_id", "bay"])]);
+        new.columns.push(col("c3", "bay"));
+        let steps = plan(&old, &new);
+        let pos = |op: fn(&MigrationOperation) -> bool| {
+            steps.iter().position(|s| op(&s.operation)).unwrap()
+        };
+        let drop = pos(|o| matches!(o, MigrationOperation::DropUniqueConstraint));
+        let add_col = pos(|o| matches!(o, MigrationOperation::AddColumn));
+        let add = pos(|o| matches!(o, MigrationOperation::AddUniqueConstraint));
+        assert!(drop < add_col && add_col < add, "{drop} {add_col} {add}");
+    }
+
+    #[test]
+    fn unchanged_or_reordered_sets_plan_nothing() {
+        let old = config(vec![s(&["packing_list_id", "packing_list_tu_details_id"])]);
+        assert!(unique_steps(&plan(&old, &old.clone())).is_empty());
+        let reordered = config(vec![s(&["packing_list_tu_details_id", "packing_list_id"])]);
+        assert!(unique_steps(&plan(&old, &reordered)).is_empty());
+    }
+
+    #[test]
+    fn renamed_column_keeps_its_constraint() {
+        // The database renames the constraint's column along with the column itself.
+        let old = config(vec![s(&["packing_list_id"])]);
+        let mut new = config(vec![s(&["list_id"])]);
+        new.columns[1].name = "list_id".into();
+        let steps = plan(&old, &new);
+        assert!(
+            unique_steps(&steps).is_empty(),
+            "{:#?}",
+            unique_steps(&steps)
+        );
+        assert!(steps
+            .iter()
+            .any(|s| matches!(s.operation, MigrationOperation::RenameColumn)));
+    }
+
+    #[test]
+    fn new_tables_get_named_inline_constraints_and_no_extra_steps() {
+        let old = FullConfig {
+            schemas: config(vec![]).schemas,
+            ..FullConfig::default()
+        };
+        let new = config(vec![s(&["packing_list_id"])]);
+        let steps = plan(&old, &new);
+        assert!(unique_steps(&steps).is_empty());
+        let create = steps
+            .iter()
+            .find(|s| matches!(s.operation, MigrationOperation::CreateTable))
+            .unwrap();
+        assert!(create.ddl.as_deref().unwrap().contains(
+            "CONSTRAINT \"packing_list_items_packing_list_id_key\" UNIQUE (\"packing_list_id\")"
+        ));
+    }
+
+    #[test]
+    fn long_names_are_shortened_deterministically() {
+        let cols = s(&[
+            "packing_list_tu_details_id",
+            "packing_list_id",
+            "another_long_column_name",
+        ]);
+        let a = unique_constraint_name("domestic_packing_list_items", &cols);
+        assert!(a.len() <= 63, "{a}");
+        assert_eq!(
+            a,
+            unique_constraint_name("domestic_packing_list_items", &cols)
+        );
+        let mut other = cols.clone();
+        other[2] = "another_long_column_namf".into();
+        assert_ne!(
+            a,
+            unique_constraint_name("domestic_packing_list_items", &other)
+        );
+        assert_eq!(unique_constraint_name("t", &s(&["a", "b"])), "t_a_b_key");
+    }
+
+    fn drop_step() -> MigrationStep {
+        let old = config(vec![s(&["packing_list_id"])]);
+        let new = config(vec![]);
+        unique_steps(&plan(&old, &new))[0].clone()
+    }
+
+    fn add_step() -> MigrationStep {
+        let old = config(vec![]);
+        let new = config(vec![s(&["packing_list_id"])]);
+        unique_steps(&plan(&old, &new))[0].clone()
+    }
+
+    #[test]
+    fn drop_is_skipped_when_no_constraint_covers_the_columns() {
+        let snap = snapshot();
+        assert!(matches!(
+            reconcile_step(&drop_step(), &snap),
+            StepDecision::Skip(_)
+        ));
+    }
+
+    #[test]
+    fn drop_targets_the_constraint_found_by_columns_whatever_its_name() {
+        let dialect = crate::db::active_dialect();
+        let mut snap = snapshot();
+        // A legacy, database-chosen name.
+        snap.add_unique(
+            "app",
+            "packing_list_items",
+            "packing_list_items_packing_li_key1",
+            &s(&["packing_list_id"]),
+        );
+        let step = drop_step();
+        assert_eq!(reconcile_step(&step, &snap), StepDecision::Execute);
+        let stmts = step_statements(&step, step.ddl.as_deref().unwrap(), &snap, dialect.as_ref());
+        assert_eq!(stmts.len(), 1);
+        assert!(
+            stmts[0].contains("packing_list_items_packing_li_key1"),
+            "{}",
+            stmts[0]
+        );
+
+        apply_step_to_snapshot(&step, &mut snap);
+        assert!(snap
+            .unique_constraints_on("app", "packing_list_items", &s(&["packing_list_id"]))
+            .is_empty());
+    }
+
+    #[test]
+    fn drop_runs_planned_ddl_when_uniques_are_unknown() {
+        let dialect = crate::db::active_dialect();
+        let mut snap = snapshot();
+        snap.uniques_known = false;
+        let step = drop_step();
+        assert_eq!(reconcile_step(&step, &snap), StepDecision::Execute);
+        let planned = step.ddl.clone().unwrap();
+        assert_eq!(
+            step_statements(&step, &planned, &snap, dialect.as_ref()),
+            vec![planned]
+        );
+    }
+
+    #[test]
+    fn add_is_skipped_when_the_columns_are_already_unique() {
+        let mut snap = snapshot();
+        snap.add_unique(
+            "app",
+            "packing_list_items",
+            "some_other_name",
+            &s(&["packing_list_id"]),
+        );
+        assert!(matches!(
+            reconcile_step(&add_step(), &snap),
+            StepDecision::Skip(_)
+        ));
+    }
+
+    #[test]
+    fn add_runs_and_is_recorded_in_the_snapshot() {
+        let mut snap = snapshot();
+        let step = add_step();
+        assert_eq!(reconcile_step(&step, &snap), StepDecision::Execute);
+        apply_step_to_snapshot(&step, &mut snap);
+        assert_eq!(
+            snap.unique_constraints_on("app", "packing_list_items", &s(&["packing_list_id"])),
+            vec!["packing_list_items_packing_list_id_key"]
+        );
+    }
+
+    #[test]
+    fn step_columns_survive_a_serialization_round_trip() {
+        let step = drop_step();
+        let json = serde_json::to_string(&step).unwrap();
+        let back: MigrationStep = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.columns, step.columns);
+        // Plans saved before the field existed still load.
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v.as_object_mut().unwrap().remove("columns");
+        let old: MigrationStep = serde_json::from_value(v).unwrap();
+        assert!(old.columns.is_empty());
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    #[test]
+    fn drop_matching_a_configured_unique_index_is_manual_outside_postgres() {
+        let old = config(vec![s(&["packing_list_id"])]);
+        let mut new = config(vec![]);
+        new.indexes = vec![IndexConfig {
+            id: "i1".into(),
+            schema_id: Some("s1".into()),
+            table_id: "t1".into(),
+            name: "pli_list_uq".into(),
+            method: None,
+            unique: true,
+            columns: vec![IndexColumnEntry::Name("packing_list_id".into())],
+            include: vec![],
+            where_: None,
+            comment: None,
+        }];
+        let steps = plan(&old, &new);
+        let drop = unique_steps(&steps)[0];
+        assert!(drop.ddl.is_none());
+        assert!(matches!(drop.safety, MigrationSafety::WarnOnly));
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn upgrade(
+        pool: &sqlx::PgPool,
+        schema: &str,
+        old: FullConfig,
+        new: FullConfig,
+    ) -> MigrationExecutionResult {
+        let dialect = crate::db::PostgresDialect;
+        let plan =
+            compute_migration_plan(&old, &new, Some(schema), None, &dialect, &HashMap::new())
+                .unwrap();
+        execute_migration_plan(
+            pool, pool, &plan, "it", "it", "it", None, "2", &dialect, false,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// End-to-end against a real Postgres: a table whose unique constraints were created inline
+    /// and unnamed (as every SDK version before this one did) is upgraded from
+    /// `[[packing_list_id], [packing_list_tu_details_id]]` to `[[packing_list_tu_details_id]]`,
+    /// then a composite set is added back.
+    /// Run with `DATABASE_URL=… cargo test --no-default-features --features postgres -- --ignored`.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "needs DATABASE_URL pointing at a Postgres database"]
+    async fn postgres_upgrade_changes_unique_constraints() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let dialect = crate::db::PostgresDialect;
+        let schema = format!("uq_it_{}", uuid::Uuid::new_v4().simple());
+        let table = "packing_list_items";
+        sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Legacy DDL: unnamed inline constraints, named by Postgres.
+        sqlx::query(&format!(
+            "CREATE TABLE \"{schema}\".\"{table}\" (id uuid PRIMARY KEY, \
+             packing_list_id uuid, packing_list_tu_details_id uuid, \
+             UNIQUE (packing_list_id), UNIQUE (packing_list_tu_details_id))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let uniques = |snap: &DbSnapshot, cols: &[&str]| -> usize {
+            snap.unique_constraints_on(&schema, table, &s(cols)).len()
+        };
+        let v1 = config(vec![
+            s(&["packing_list_id"]),
+            s(&["packing_list_tu_details_id"]),
+        ]);
+        let v2 = config(vec![s(&["packing_list_tu_details_id"])]);
+        let v3 = config(vec![
+            s(&["packing_list_tu_details_id"]),
+            s(&["packing_list_id", "packing_list_tu_details_id"]),
+        ]);
+
+        let before = crate::db::introspect(&pool, &dialect, &[schema.clone()]).await;
+        assert!(before.uniques_known);
+        assert_eq!(uniques(&before, &["packing_list_id"]), 1);
+
+        let r = upgrade(&pool, &schema, v1, v2.clone()).await;
+        assert_eq!(r.applied, 1, "{:?} {:?}", r.warnings, r.skips);
+        let after = crate::db::introspect(&pool, &dialect, &[schema.clone()]).await;
+        assert_eq!(uniques(&after, &["packing_list_id"]), 0);
+        assert_eq!(uniques(&after, &["packing_list_tu_details_id"]), 1);
+
+        let r = upgrade(&pool, &schema, v2, v3.clone()).await;
+        assert_eq!(r.applied, 1, "{:?} {:?}", r.warnings, r.skips);
+        let after = crate::db::introspect(&pool, &dialect, &[schema.clone()]).await;
+        assert_eq!(
+            uniques(&after, &["packing_list_tu_details_id", "packing_list_id"]),
+            1
+        );
+
+        // Re-applying the same upgrade is a no-op: the add is skipped, not failed.
+        let r = upgrade(
+            &pool,
+            &schema,
+            config(vec![s(&["packing_list_tu_details_id"])]),
+            v3,
+        )
+        .await;
+        assert_eq!((r.applied, r.skipped), (0, 1), "{:?}", r.skips);
+
+        sqlx::query(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_ddl() {
+        let d = crate::db::PostgresDialect;
+        assert_eq!(
+            d.add_unique_constraint_sql("app", "t", "t_a_b_key", &s(&["a", "b"])),
+            "ALTER TABLE \"app\".\"t\" ADD CONSTRAINT \"t_a_b_key\" UNIQUE (\"a\", \"b\")"
+        );
+        assert_eq!(
+            d.drop_unique_constraint_sql("app", "t", "t_a_key"),
+            "ALTER TABLE \"app\".\"t\" DROP CONSTRAINT IF EXISTS \"t_a_key\""
+        );
+        let sql = d.introspect_unique_constraints_sql("app").unwrap();
+        assert!(
+            sql.contains("contype = 'u'") && sql.contains("'app'"),
+            "{sql}"
+        );
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_ddl() {
+        let d = crate::db::MySqlDialect;
+        assert!(d
+            .drop_unique_constraint_sql("app", "t", "t_a_key")
+            .contains("DROP INDEX"));
+        assert!(d
+            .add_unique_constraint_sql("app", "t", "t_a_key", &s(&["a"]))
+            .contains("ADD CONSTRAINT"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_ddl() {
+        let d = crate::db::SqliteDialect;
+        assert!(d
+            .add_unique_constraint_sql("main", "t", "t_a_key", &s(&["a"]))
+            .starts_with("CREATE UNIQUE INDEX IF NOT EXISTS"));
+        assert!(d
+            .drop_unique_constraint_sql("main", "t", "t_a_key")
+            .starts_with("DROP INDEX IF EXISTS"));
     }
 }
