@@ -2113,6 +2113,7 @@ pub async fn create(
         process_json_asset_fields(&state, &entity, &tenant_id_str, &mut body).await?;
     }
 
+    RequestValidator::normalize(&mut body, &entity.validation);
     RequestValidator::validate(&body, &entity.validation)?;
     if let Some(reg) = load_extensible_registry(&state, &entity, tenant_id_opt.as_deref()).await? {
         validate_extensible_fields(&body, &entity, &reg, ValidateMode::Full)?;
@@ -2226,6 +2227,7 @@ pub async fn create_graph(
     // Validate the parent record (full semantics — all required fields enforced).
     let mut parent_body = hashmap_keys_to_snake_case(&body_to_map(data_val)?);
     process_json_asset_fields(&state, &entity, &tenant_id_str, &mut parent_body).await?;
+    RequestValidator::normalize(&mut parent_body, &entity.validation);
     RequestValidator::validate(&parent_body, &entity.validation)?;
     if let Some(reg) = load_extensible_registry(&state, &entity, tenant_id_opt.as_deref()).await? {
         validate_extensible_fields(&parent_body, &entity, &reg, ValidateMode::Full)?;
@@ -2302,6 +2304,7 @@ pub async fn create_graph(
                     )));
                 }
                 process_json_asset_fields(&state, &child_entity, &tenant_id_str, &mut cb).await?;
+                RequestValidator::normalize(&mut cb, &child_validation);
                 RequestValidator::validate(&cb, &child_validation)?;
                 if let Some(ref reg) = child_reg {
                     validate_extensible_fields(&cb, &child_entity, reg, ValidateMode::Full)?;
@@ -2601,6 +2604,7 @@ pub async fn update(
         process_json_asset_fields(&state, &entity, &tenant_id_str, &mut body).await?;
     }
 
+    RequestValidator::normalize(&mut body, &entity.validation);
     RequestValidator::validate_partial(&body, &entity.validation)?;
     if let Some(reg) = load_extensible_registry(&state, &entity, tenant_id_opt.as_deref()).await? {
         validate_extensible_fields(&body, &entity, &reg, ValidateMode::Partial)?;
@@ -2850,6 +2854,9 @@ pub async fn bulk_create(
         vec![None; items.len()]
     };
     let mut all_errors: Vec<BulkFieldError> = Vec::new();
+    for item in items.iter_mut() {
+        RequestValidator::normalize(item, &entity.validation);
+    }
     for (index, item) in items.iter().enumerate() {
         for (field, message) in RequestValidator::validate_collecting(item, &entity.validation) {
             all_errors.push(BulkFieldError {
@@ -2999,7 +3006,7 @@ pub async fn bulk_update(
         "patch",
     )
     .await?;
-    let items: Vec<HashMap<String, Value>> = match body {
+    let mut items: Vec<HashMap<String, Value>> = match body {
         Value::Array(arr) => {
             let mut out = Vec::new();
             for v in arr {
@@ -3010,6 +3017,9 @@ pub async fn bulk_update(
         _ => return Err(AppError::BadRequest("body must be a JSON array".into())),
     };
     let mut all_errors: Vec<BulkFieldError> = Vec::new();
+    for item in items.iter_mut() {
+        RequestValidator::normalize(item, &entity.validation);
+    }
     for (index, item) in items.iter().enumerate() {
         for (field, message) in RequestValidator::validate_collecting(item, &entity.validation) {
             all_errors.push(BulkFieldError {
@@ -3532,6 +3542,7 @@ pub async fn create_package(
         process_json_asset_fields(&state, &entity, &tenant_id_str, &mut body).await?;
     }
 
+    RequestValidator::normalize(&mut body, &entity.validation);
     RequestValidator::validate(&body, &entity.validation)?;
     if let Some(reg) = load_extensible_registry(&state, &entity, tenant_id_opt.as_deref()).await? {
         validate_extensible_fields(&body, &entity, &reg, ValidateMode::Full)?;
@@ -3646,6 +3657,7 @@ pub async fn create_graph_package(
     // Validate the parent record (full semantics — all required fields enforced).
     let mut parent_body = hashmap_keys_to_snake_case(&body_to_map(data_val)?);
     process_json_asset_fields(&state, &entity, &tenant_id_str, &mut parent_body).await?;
+    RequestValidator::normalize(&mut parent_body, &entity.validation);
     RequestValidator::validate(&parent_body, &entity.validation)?;
     if let Some(reg) = load_extensible_registry(&state, &entity, tenant_id_opt.as_deref()).await? {
         validate_extensible_fields(&parent_body, &entity, &reg, ValidateMode::Full)?;
@@ -3718,6 +3730,7 @@ pub async fn create_graph_package(
                     )));
                 }
                 process_json_asset_fields(&state, &child_entity, &tenant_id_str, &mut cb).await?;
+                RequestValidator::normalize(&mut cb, &child_validation);
                 RequestValidator::validate(&cb, &child_validation)?;
                 if let Some(ref reg) = child_reg {
                     validate_extensible_fields(&cb, &child_entity, reg, ValidateMode::Full)?;
@@ -4025,6 +4038,7 @@ pub async fn update_package(
         process_json_asset_fields(&state, &entity, &tenant_id_str, &mut body).await?;
     }
 
+    RequestValidator::normalize(&mut body, &entity.validation);
     RequestValidator::validate_partial(&body, &entity.validation)?;
     if let Some(reg) = load_extensible_registry(&state, &entity, tenant_id_opt.as_deref()).await? {
         validate_extensible_fields(&body, &entity, &reg, ValidateMode::Partial)?;
@@ -4280,6 +4294,9 @@ pub async fn bulk_create_package(
         vec![None; items.len()]
     };
     let mut all_errors: Vec<BulkFieldError> = Vec::new();
+    for item in items.iter_mut() {
+        RequestValidator::normalize(item, &entity.validation);
+    }
     for (index, item) in items.iter().enumerate() {
         for (field, message) in RequestValidator::validate_collecting(item, &entity.validation) {
             all_errors.push(BulkFieldError {
@@ -4435,7 +4452,7 @@ pub async fn bulk_update_package(
         "patch",
     )
     .await?;
-    let items: Vec<HashMap<String, Value>> = match body {
+    let mut items: Vec<HashMap<String, Value>> = match body {
         Value::Array(arr) => {
             let mut out = Vec::new();
             for v in arr {
@@ -4446,6 +4463,9 @@ pub async fn bulk_update_package(
         _ => return Err(AppError::BadRequest("body must be a JSON array".into())),
     };
     let mut all_errors: Vec<BulkFieldError> = Vec::new();
+    for item in items.iter_mut() {
+        RequestValidator::normalize(item, &entity.validation);
+    }
     for (index, item) in items.iter().enumerate() {
         for (field, message) in RequestValidator::validate_collecting(item, &entity.validation) {
             all_errors.push(BulkFieldError {

@@ -15,7 +15,8 @@ use tracing::{debug, error};
 use crate::config::ResolvedEntity;
 use crate::config::ResolvedModel;
 use crate::error::AppError;
-use crate::service::{CrudService, TenantExecutor};
+use crate::extensible_fields::{validate_extensible_fields, ValidateMode};
+use crate::service::{CrudService, RequestValidator, TenantExecutor};
 use crate::sql::{parse_rsql, parse_sort};
 use crate::state::AppState;
 use crate::tenant::TenantStrategy;
@@ -310,7 +311,8 @@ async fn dispatch_operation(
         }
 
         "create" => {
-            let body = extract_body(args);
+            let mut body = extract_body(args);
+            validate_body(state, entity, tenant_id, &mut body, ValidateMode::Full).await?;
             let rls_tenant = if strategy == TenantStrategy::Rls {
                 Some(tenant_id)
             } else {
@@ -335,7 +337,8 @@ async fn dispatch_operation(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| AppError::BadRequest("id is required".into()))?;
             let id_val = Value::String(id_str.to_string());
-            let body = extract_body(args);
+            let mut body = extract_body(args);
+            validate_body(state, entity, tenant_id, &mut body, ValidateMode::Partial).await?;
             let row = CrudService::update(
                 &mut executor,
                 entity,
@@ -372,6 +375,29 @@ async fn dispatch_operation(
             "unsupported operation: {other}"
         ))),
     }
+}
+
+/// Same request validation as the REST create/update handlers: blank → null for `allow_null`
+/// columns, the api entity's per-column rules (full for create, partial for update), then the
+/// tenant's extensible-field definitions.
+async fn validate_body(
+    state: &AppState,
+    entity: &ResolvedEntity,
+    tenant_id: &str,
+    body: &mut HashMap<String, Value>,
+    mode: ValidateMode,
+) -> Result<(), AppError> {
+    RequestValidator::normalize(body, &entity.validation);
+    match mode {
+        ValidateMode::Full => RequestValidator::validate(body, &entity.validation)?,
+        ValidateMode::Partial => RequestValidator::validate_partial(body, &entity.validation)?,
+    }
+    if let Some(reg) =
+        crate::handlers::entity::load_extensible_registry(state, entity, Some(tenant_id)).await?
+    {
+        validate_extensible_fields(body, entity, &reg, mode)?;
+    }
+    Ok(())
 }
 
 fn extract_body(args: &rmcp::model::JsonObject) -> HashMap<String, Value> {

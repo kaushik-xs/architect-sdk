@@ -205,8 +205,43 @@ pub fn validate(config: &FullConfig) -> Result<(), ConfigError> {
         if !path_segments.insert(api.path_segment.as_str()) {
             return Err(ConfigError::DuplicatePathSegment(api.path_segment.clone()));
         }
+        validate_allow_null(config, api)?;
     }
 
+    Ok(())
+}
+
+/// `allow_null: true` contradicts `required: true`, and can't be honoured on a NOT NULL column
+/// (the insert would fail in the database instead of storing null).
+fn validate_allow_null(
+    config: &FullConfig,
+    api: &crate::config::ApiEntityConfig,
+) -> Result<(), ConfigError> {
+    for (col, rule) in &api.validation {
+        if rule.allow_null != Some(true) {
+            continue;
+        }
+        let invalid = |msg: &str| {
+            ConfigError::Validation(format!(
+                "api entity '{}': validation for '{}': {}",
+                api.path_segment, col, msg
+            ))
+        };
+        if rule.required == Some(true) {
+            return Err(invalid(
+                "`allow_null: true` cannot be combined with `required: true`",
+            ));
+        }
+        let not_null = config
+            .columns
+            .iter()
+            .any(|c| c.table_id == api.entity_id && &c.name == col && !c.nullable);
+        if not_null {
+            return Err(invalid(
+                "`allow_null: true` needs a nullable column (it is NOT NULL)",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -533,6 +568,43 @@ mod tests {
     #[test]
     fn valid_config_passes() {
         assert!(validate(&minimal_config()).is_ok());
+    }
+
+    // --- allow_null ---
+
+    fn with_rule(nullable: bool, rule: crate::config::ValidationRule) -> FullConfig {
+        let mut c = minimal_config();
+        c.columns.push(ColumnConfig {
+            nullable,
+            ..column("c2", "t1", "status")
+        });
+        c.api_entities[0].validation.insert("status".into(), rule);
+        c
+    }
+
+    #[test]
+    fn allow_null_rules() {
+        use crate::config::ValidationRule;
+        let allow = |required| ValidationRule {
+            allow_null: Some(true),
+            required,
+            ..Default::default()
+        };
+        assert!(validate(&with_rule(true, allow(None))).is_ok());
+        assert!(validate(&with_rule(true, allow(Some(true))))
+            .unwrap_err()
+            .to_string()
+            .contains("required"));
+        assert!(validate(&with_rule(false, allow(None)))
+            .unwrap_err()
+            .to_string()
+            .contains("NOT NULL"));
+        // allow_null: false is fine anywhere.
+        let deny = ValidationRule {
+            allow_null: Some(false),
+            ..Default::default()
+        };
+        assert!(validate(&with_rule(false, deny)).is_ok());
     }
 
     // --- generated columns ---

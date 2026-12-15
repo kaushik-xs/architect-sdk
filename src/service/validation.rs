@@ -39,6 +39,27 @@ impl RequestValidator {
         Ok(())
     }
 
+    /// Turn blank strings (empty or whitespace only) into null for columns whose rule has
+    /// `allow_null: true`, unless the blank string is itself one of the `allowed` values.
+    /// Call before `validate` / `validate_partial` / `validate_collecting` so the stored value
+    /// is `NULL` rather than `""`.
+    pub fn normalize(body: &mut HashMap<String, Value>, rules: &HashMap<String, ValidationRule>) {
+        for (col, v) in body.iter_mut() {
+            let Some(rule) = rules.get(col) else { continue };
+            if rule.allow_null != Some(true) {
+                continue;
+            }
+            let blank = v.as_str().is_some_and(|s| s.trim().is_empty());
+            let blank_allowed = rule
+                .allowed
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|x| value_eq(v, x)));
+            if blank && !blank_allowed {
+                *v = Value::Null;
+            }
+        }
+    }
+
     /// Like `validate` but collects all errors instead of stopping at the first.
     /// Returns a vec of (field, message) pairs.
     pub fn validate_collecting(
@@ -64,6 +85,9 @@ impl RequestValidator {
 
 fn validate_field(col: &str, v: &Value, rule: &ValidationRule) -> Result<(), AppError> {
     if v.is_null() {
+        if rule.allow_null == Some(false) {
+            return Err(AppError::Validation(format!("{} cannot be null", col)));
+        }
         return Ok(());
     }
     if let Some(format) = &rule.format {
@@ -379,6 +403,85 @@ mod tests {
         let b = body(&[("name", json!("Alice"))]);
         let errors = RequestValidator::validate_collecting(&b, &rules);
         assert!(errors.is_empty());
+    }
+
+    // --- allow_null ---
+
+    fn status_rule(allow_null: Option<bool>) -> HashMap<String, ValidationRule> {
+        rules_map(&[(
+            "status",
+            rule(|r| {
+                r.allowed = Some(vec![json!("active"), json!("inactive")]);
+                r.pattern = Some("^[a-z]+$".into());
+                r.allow_null = allow_null;
+            }),
+        )])
+    }
+
+    #[test]
+    fn allow_null_true_turns_blank_into_null() {
+        let rules = status_rule(Some(true));
+        for blank in ["", "   "] {
+            let mut b = body(&[("status", json!(blank))]);
+            RequestValidator::normalize(&mut b, &rules);
+            assert_eq!(b.get("status"), Some(&Value::Null));
+            assert!(RequestValidator::validate(&b, &rules).is_ok());
+            assert!(RequestValidator::validate_partial(&b, &rules).is_ok());
+        }
+    }
+
+    #[test]
+    fn allow_null_true_still_checks_real_values() {
+        let rules = status_rule(Some(true));
+        let mut b = body(&[("status", json!("pending"))]);
+        RequestValidator::normalize(&mut b, &rules);
+        assert_eq!(b.get("status"), Some(&json!("pending")));
+        assert!(RequestValidator::validate(&b, &rules).is_err());
+    }
+
+    #[test]
+    fn allow_null_true_keeps_blank_when_blank_is_allowed() {
+        let rules = rules_map(&[(
+            "status",
+            rule(|r| {
+                r.allowed = Some(vec![json!(""), json!("active")]);
+                r.allow_null = Some(true);
+            }),
+        )]);
+        let mut b = body(&[("status", json!(""))]);
+        RequestValidator::normalize(&mut b, &rules);
+        assert_eq!(b.get("status"), Some(&json!("")));
+        assert!(RequestValidator::validate(&b, &rules).is_ok());
+    }
+
+    #[test]
+    fn blank_is_not_normalized_without_allow_null() {
+        for allow_null in [None, Some(false)] {
+            let rules = status_rule(allow_null);
+            let mut b = body(&[("status", json!(""))]);
+            RequestValidator::normalize(&mut b, &rules);
+            assert_eq!(b.get("status"), Some(&json!("")));
+            assert!(RequestValidator::validate(&b, &rules).is_err());
+        }
+    }
+
+    #[test]
+    fn allow_null_false_rejects_null_on_create_and_update() {
+        let rules = status_rule(Some(false));
+        let b = body(&[("status", Value::Null)]);
+        assert!(RequestValidator::validate(&b, &rules).is_err());
+        assert!(RequestValidator::validate_partial(&b, &rules).is_err());
+        assert_eq!(RequestValidator::validate_collecting(&b, &rules).len(), 1);
+        // Omitting the field is still fine — that's what `required` is for.
+        assert!(RequestValidator::validate(&body(&[]), &rules).is_ok());
+    }
+
+    #[test]
+    fn allow_null_unset_accepts_null() {
+        let rules = status_rule(None);
+        let b = body(&[("status", Value::Null)]);
+        assert!(RequestValidator::validate(&b, &rules).is_ok());
+        assert!(RequestValidator::validate_partial(&b, &rules).is_ok());
     }
 }
 

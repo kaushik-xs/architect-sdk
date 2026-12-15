@@ -283,6 +283,12 @@ pub struct ValidationRule {
     pub pattern: Option<String>,
     #[serde(default)]
     pub allowed: Option<Vec<serde_json::Value>>,
+    /// Null handling for this column. `true`: null is accepted, and a blank string (empty or
+    /// whitespace only) is stored as null — so an unset select in a form doesn't fail `allowed`
+    /// or `pattern`. `false`: null is rejected whenever the field is sent, on update too.
+    /// Omitted: null is accepted unless `required` (the original behaviour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_null: Option<bool>,
     #[serde(default)]
     pub minimum: Option<f64>,
     #[serde(default)]

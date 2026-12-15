@@ -177,6 +177,7 @@ Pass `--dry-run` to print what would change without writing.
 - **`allowed`**: value in list passes; value outside list fails
 - **`minimum`** / **`maximum`**: at boundary passes; beyond boundary fails
 - **Null passthrough**: `null` value skips all field-level checks (format, length, etc.)
+- **`allow_null`**: `true` turns blank strings into `null` (unless `""` is in `allowed`); `false` rejects `null` on create and update; unset accepts `null`
 - **`validate_collecting`**: collects all errors; returns empty vec on success
 
 #### `src/config/validator.rs` — config referential integrity (9 tests)
@@ -854,7 +855,9 @@ Every table automatically gets: `created_at`, `updated_at`, `archived_at`, `crea
 }
 ```
 
-**Validation rules:** `required`, `min_length`, `max_length`, `pattern` (regex), `allowed` (enum list), `minimum`, `maximum`, `format` (`email` | `uuid`).
+**Validation rules:** `required`, `min_length`, `max_length`, `pattern` (regex), `allowed` (enum list), `minimum`, `maximum`, `format` (`email` | `uuid`), `allow_null`.
+
+**`allow_null`** *(boolean)*: how `null` is treated. Unset (default): `null` is accepted unless `required`, and skips every other check. `true`: same, and a blank string (empty or whitespace only) is stored as `null`, so a form that sends `""` for an unpicked option doesn't fail `allowed` or `pattern` — unless `""` is itself one of the `allowed` values. Can't be combined with `required: true` or used on a NOT NULL column (config error). `false`: `null` is rejected (422) whenever the field is sent, including PATCH and bulk update; leaving the field out is still fine.
 
 **`id_format`** *(object, text columns only)*: server-assigned formatted ID with an auto-incrementing counter, e.g. `{ "pattern": "INV-{YYYY}-{seq:5}" }`. See [Formatted IDs](#13-formatted-ids-auto-increment-patterns).
 
